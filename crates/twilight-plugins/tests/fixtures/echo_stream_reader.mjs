@@ -104,10 +104,11 @@ export async function activate(c) {
         return { error: String(e.message ?? e) }
       }
     }
+    // 插件 fetch 已允许任意明文 HTTP；这里验证明文 http 请求确实发出并拿到夹具响应。
     if (action === 'http') {
       try {
-        await fetch('http://127.0.0.1:9/denied')
-        return { error: 'not denied' }
+        const r = await fetch('http://plain-http-test.invalid/plain-ok')
+        return { status: r.status, text: await r.text() }
       } catch (e) {
         return { error: String(e.message ?? e) }
       }
@@ -115,8 +116,8 @@ export async function activate(c) {
     if (action === 'seek-denied') {
       try {
         const r = await get('redirect')
-        await r.bytes()
-        return { error: 'not denied' }
+        const text = await r.text()
+        return { status: r.status, url: r.url, text }
       } catch (e) {
         return { error: String(e.message ?? e) }
       }

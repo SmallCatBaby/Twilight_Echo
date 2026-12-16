@@ -86,6 +86,17 @@ fn remote_url_policy_describes_loopback_without_widening_http_access() {
             "insecure HTTP is blocked for non-loopback host `example.invalid`"
         );
     }
+
+    // 默认策略保持不变；显式开启 allow_insecure_http 后放行任意主机明文 HTTP。
+    use twilight_plugins::proxy::validate_remote_url_with;
+    assert!(validate_remote_url_with("http://example.invalid/", false, false).is_err());
+    let allowed = validate_remote_url_with("http://example.invalid/", false, true)
+        .expect("allow_insecure_http must permit plain HTTP for any host");
+    assert_eq!(allowed.scheme(), "http");
+    assert!(validate_remote_url_with("http://127.0.0.1:9/plain", false, true).is_ok());
+    // 带内嵌凭据的 URL 与非 http(s) 协议在开启后仍被拒绝。
+    assert!(validate_remote_url_with("http://user:pass@example.invalid/", false, true).is_err());
+    assert!(validate_remote_url_with("ftp://example.invalid/", false, true).is_err());
 }
 
 #[test]

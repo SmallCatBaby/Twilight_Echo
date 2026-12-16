@@ -101,6 +101,9 @@ impl Default for ProxyConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct SafeFetchOptions {
     pub allow_loopback_http: bool,
+    /// 允许明文 HTTP 访问任意主机（含每一跳重定向）。默认 false，保持宿主内部路径的原有策略；
+    /// 仅插件 `fetch` 与下载直链拉流显式开启。
+    pub allow_insecure_http: bool,
     pub max_bytes: usize,
     pub max_redirects: usize,
 }
@@ -109,6 +112,7 @@ impl Default for SafeFetchOptions {
     fn default() -> Self {
         Self {
             allow_loopback_http: false,
+            allow_insecure_http: false,
             max_bytes: 16 * 1024 * 1024,
             max_redirects: 5,
         }
@@ -137,7 +141,18 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Validates a remote download / index URL, forbidding embedded credentials and insecure non-loopback HTTP.
+///
+/// `allow_insecure_http` 为 true 时放行任意主机的明文 HTTP（仍拒绝带凭据的 URL 与非 http(s) 协议）。
 pub fn validate_remote_url(raw: &str, allow_loopback_http: bool) -> Result<Url> {
+    validate_remote_url_with(raw, allow_loopback_http, false)
+}
+
+/// 与 [`validate_remote_url`] 相同，但可显式放行任意主机的明文 HTTP。
+pub fn validate_remote_url_with(
+    raw: &str,
+    allow_loopback_http: bool,
+    allow_insecure_http: bool,
+) -> Result<Url> {
     let url = Url::parse(raw.trim())
         .map_err(|e| PluginError::InvalidInput(format!("invalid URL `{raw}`: {e}")))?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -151,6 +166,7 @@ pub fn validate_remote_url(raw: &str, allow_loopback_http: bool) -> Result<Url> 
         .ok_or_else(|| PluginError::InvalidInput("URL missing hostname".into()))?;
     match scheme {
         "https" => Ok(url),
+        "http" if allow_insecure_http => Ok(url),
         "http" if allow_loopback_http && is_loopback_host(host) => Ok(url),
         "http" if is_loopback_host(host) => Err(PluginError::Security(format!(
             "plain HTTP is disabled for loopback host `{host}`; HTTPS is required"
@@ -568,6 +584,12 @@ impl ProxyAwareHttpClient {
             return self.stream_fixtures.lock().unwrap().remove(url.path())
                 .ok_or_else(||PluginError::NotFound("reference response not registered".into()));
         }
+        // test fixture: 明文 HTTP 夹具（仅测试用域名，不触网）。
+        #[cfg(test)]
+        if url.host_str()==Some("plain-http-test.invalid") {
+            return self.stream_fixtures.lock().unwrap().remove(url.path())
+                .ok_or_else(||PluginError::NotFound("reference response not registered".into()));
+        }
         #[cfg(any(test,feature="provider-fixtures"))]
         if self.offline_bili {
             let fixture=if self.offline_qishui {crate::runtime::official_qishui_fixture::api(&self.qishui_phone,&method,url,headers,body)?}else if let Some(r)=self.offline_accounts.reply(self.provider_scope,url,headers,body)?{r}else{crate::runtime::official_bili_fixture::api(url.as_str(),self.provider_scope,body)?};
@@ -631,7 +653,11 @@ impl ProxyAwareHttpClient {
         mut body: Option<Vec<u8>>,
         opts: SafeFetchOptions,
     ) -> Result<Response> {
-        let mut current = validate_remote_url(raw_url, opts.allow_loopback_http)?;
+        let mut current = validate_remote_url_with(
+            raw_url,
+            opts.allow_loopback_http,
+            opts.allow_insecure_http,
+        )?;
 
         for hop in 0..=opts.max_redirects {
             if self.provider_scope.is_some_and(|p|!p.api(&current)) {
@@ -660,12 +686,16 @@ impl ProxyAwareHttpClient {
                     PluginError::InvalidInput(format!("invalid redirect target `{loc}`: {e}"))
                 })?;
 
-                if current.scheme() == "https" && next.scheme() == "http" {
+                if !opts.allow_insecure_http && current.scheme() == "https" && next.scheme() == "http" {
                     return Err(PluginError::Security(format!(
                         "blocked insecure HTTPS -> HTTP redirect downgrade to `{next}`"
                     )));
                 }
-                let validated_next = validate_remote_url(next.as_str(), opts.allow_loopback_http)?;
+                let validated_next = validate_remote_url_with(
+                    next.as_str(),
+                    opts.allow_loopback_http,
+                    opts.allow_insecure_http,
+                )?;
                 if matches!(status.as_u16(), 301..=303) {
                     method = Method::GET;
                     body = None;
@@ -921,8 +951,25 @@ pub async fn read_stream_bounded_to_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{ProxySource, media_retry_direct};
+    use super::{ProxySource, media_retry_direct, validate_remote_url, validate_remote_url_with};
     use reqwest::StatusCode;
+
+    /// 默认策略不变（拒绝明文 HTTP）；显式开启 allow_insecure_http 后放行任意主机明文 HTTP。
+    #[test]
+    fn insecure_http_is_opt_in_is_explicit() {
+        assert!(validate_remote_url("http://search.kuwo.cn/r.s?all=test", false).is_err());
+        assert!(validate_remote_url_with("http://search.kuwo.cn/r.s?all=test", false, false).is_err());
+        let url = validate_remote_url_with("http://search.kuwo.cn/r.s?all=test", false, true)
+            .expect("allow_insecure_http must permit plain HTTP");
+        assert_eq!(url.scheme(), "http");
+        assert_eq!(url.host_str(), Some("search.kuwo.cn"));
+        assert!(validate_remote_url_with("http://msearchcdn.kugou.com/x", false, true).is_ok());
+        assert!(validate_remote_url_with("https://example.com/x", false, true).is_ok());
+        // 带凭据的 URL 与非 http(s) 协议仍然拒绝。
+        assert!(validate_remote_url_with("http://user:pass@example.com/", false, true).is_err());
+        assert!(validate_remote_url_with("ftp://example.com/x", false, true).is_err());
+        assert!(validate_remote_url_with("file:///C:/Windows/win.ini", false, true).is_err());
+    }
 
     #[test]
     fn only_probed_local_proxies_yield_failed_media_to_direct() {

@@ -74,6 +74,7 @@ pub(super) async fn prepare(g: &Gateway, q: &Map<String, Value>, cookie: &str) -
                 &[],
                 SafeFetchOptions {
                     allow_loopback_http: g.config().allow_loopback_http,
+                    allow_insecure_http: false,
                     max_bytes: 64 * 1024,
                     max_redirects: 0,
                 },

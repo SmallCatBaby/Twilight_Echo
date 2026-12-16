@@ -78,6 +78,23 @@ async fn fetch_stream_strict_worker_delivers_headers_and_utf8_before_tail_then_r
     let (_c, _, cancelled) = fixture(&http, "/cancel");
     let (sibling, _, clones_released) = fixture(&http, "/clone-cancel");
     let (_l, _, left_open) = fixture(&http, "/leaked");
+    // 明文 HTTP 与 HTTPS->HTTP 重定向在插件 fetch 中放行；响应仍走夹具，不触网。
+    let plain_ok = http::Response::builder()
+        .status(200)
+        .url("http://plain-http-test.invalid/plain-ok".parse().unwrap())
+        .header("content-type", "text/plain")
+        .body(reqwest::Body::from("plain-http-allowed"))
+        .unwrap()
+        .into();
+    http.fixture_stream("/plain-ok", plain_ok);
+    let redirect_ok = http::Response::builder()
+        .status(200)
+        .url("http://plain-http-test.invalid/not-allowed".parse().unwrap())
+        .header("content-type", "text/plain")
+        .body(reqwest::Body::from("downgraded-ok"))
+        .unwrap()
+        .into();
+    http.fixture_stream("/not-allowed", redirect_ok);
     // reqwest uses the decoded Body's size hint, not the Content-Length
     // header (e.g. HEAD or decompression). Supply a known-size body.
     struct KnownBody {
@@ -103,12 +120,13 @@ async fn fetch_stream_strict_worker_delivers_headers_and_utf8_before_tail_then_r
         .into();
     assert_eq!(oversized.content_length(), Some(size as u64));
     http.fixture_stream("/size", oversized);
+    // 重定向目标改为测试用明文域名（夹具响应，不触网），验证 HTTPS->HTTP 重定向放行。
     http.fixture_stream(
         "/redirect",
         http::Response::builder()
             .status(302)
             .url("https://stream-test.invalid/redirect".parse().unwrap())
-            .header("location", "http://127.0.0.1:9/not-allowed")
+            .header("location", "http://plain-http-test.invalid/not-allowed")
             .body(reqwest::Body::from(""))
             .unwrap()
             .into(),
@@ -194,18 +212,13 @@ async fn fetch_stream_strict_worker_delivers_headers_and_utf8_before_tail_then_r
             .contains("exceeds limit")
     );
     dropped(oversize_dropped).await;
-    for (action, reason) in [
-        ("http", "https is required"),
-        ("seek-denied", "https -> http redirect downgrade"),
-    ] {
-        let response = ask(&m, ID, action).await;
-        let error = response["error"].as_str().unwrap().to_lowercase();
-        assert!(
-            error.contains(reason),
-            "{action} expected {reason}, got {error}"
-        );
-        println!("{action} refused: {error}");
-    }
+    // 插件 fetch 放行明文 HTTP 与 HTTPS->HTTP 重定向（原上游断言为拒绝）。
+    let plain = ask(&m, ID, "http").await;
+    assert_eq!(plain["status"], 200, "plain http fetch should succeed: {plain}");
+    assert_eq!(plain["text"], "plain-http-allowed");
+    let downgraded = ask(&m, ID, "seek-denied").await;
+    assert_eq!(downgraded["status"], 200, "https->http redirect should succeed: {downgraded}");
+    assert_eq!(downgraded["text"], "downgraded-ok");
     assert_eq!(ask(&m, ID, "leave-open").await["headers"], true);
     m.shutdown_all().await;
     dropped(left_open).await;

@@ -4,7 +4,7 @@
 
 use crate::error::{PluginError, Result, redact_sensitive_text};
 use crate::proxy::{
-    ProxyAwareHttpClient, SafeFetchOptions, validate_remote_url,
+    ProxyAwareHttpClient, SafeFetchOptions, validate_remote_url_with,
 };
 use crate::types::TwilightPluginPermission;
 use aes::cipher::block_padding::Pkcs7;
@@ -959,8 +959,9 @@ async fn perform_sandbox_fetch(
 ) -> std::result::Result<String, String> {
     shared.require_permission(TwilightPluginPermission::Network)?;
 
-    let parsed =
-        validate_remote_url(raw_url, shared.allow_loopback_http).map_err(|e| e.to_string())?;
+    // 插件 fetch 允许任意主机的明文 HTTP（含重定向每一跳）。
+    let parsed = validate_remote_url_with(raw_url, shared.allow_loopback_http, true)
+        .map_err(|e| e.to_string())?;
     let method = Method::from_bytes(method_str.trim().to_ascii_uppercase().as_bytes())
         .map_err(|e| format!("invalid HTTP method `{method_str}`: {e}"))?;
 
@@ -989,6 +990,7 @@ async fn perform_sandbox_fetch(
                 body,
                 SafeFetchOptions {
                     allow_loopback_http: shared.allow_loopback_http,
+                    allow_insecure_http: true,
                     max_bytes: MAX_FETCH_RESPONSE_BYTES,
                     max_redirects: 5,
                 },

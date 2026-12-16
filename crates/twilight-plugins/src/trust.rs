@@ -562,6 +562,7 @@ impl PluginIndexService {
                 &extra_headers,
                 SafeFetchOptions {
                     allow_loopback_http: self.allow_loopback_http,
+                    allow_insecure_http: false,
                     max_bytes: MAX_PLUGIN_INDEX_BYTES,
                     max_redirects: 5,
                 },
@@ -678,6 +679,7 @@ impl PluginIndexService {
                 download_url.as_str(),
                 SafeFetchOptions {
                     allow_loopback_http: self.allow_loopback_http,
+                    allow_insecure_http: false,
                     max_bytes: MAX_PLUGIN_PACKAGE_BYTES as usize,
                     max_redirects: 5,
                 },

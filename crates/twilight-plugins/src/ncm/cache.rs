@@ -183,6 +183,7 @@ impl NcmSongCache {
                 url,
                 SafeFetchOptions {
                     allow_loopback_http: self.allow_loopback_http,
+                    allow_insecure_http: false,
                     max_bytes: MAX_CACHED_SONG_BYTES as usize,
                     max_redirects: 5,
                 },
