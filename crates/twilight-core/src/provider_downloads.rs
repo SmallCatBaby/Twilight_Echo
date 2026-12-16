@@ -213,6 +213,29 @@ struct RemoteDownloadFile {
     actual_quality: Option<String>,
 }
 
+/// 校验 Provider 交付的下载地址：接受 `https://` 与明文 `http://` 直链，由宿主直接拉流下载；
+/// 原先要求的 `127.0.0.1` 回环代理仅作为可选方式继续兼容（内置/旧插件仍可返回回环地址）。
+fn validate_provider_download_url(raw: &str, locale: crate::i18n::AppLocale) -> CoreResult<url::Url> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| {
+        CoreError::InvalidArgument(match locale {
+            crate::i18n::AppLocale::ZhCn => format!("下载 URL 无效：{e}"),
+            crate::i18n::AppLocale::EnUs => format!("Invalid download URL: {e}"),
+        })
+    })?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(CoreError::InvalidArgument(
+            crate::i18n::pick(
+                locale,
+                "Provider 下载文件必须使用 http(s) 直链或 127.0.0.1 回环代理交付",
+                "Provider download file must be an http(s) direct URL or delivered via 127.0.0.1 loopback proxy",
+            )
+            .into(),
+        ));
+    }
+    Ok(parsed)
+}
+
 struct TaskEntry {
     task: CoreDownloadTask,
     committing: bool,
@@ -826,27 +849,7 @@ impl CoreDownloadsService {
                 crate::i18n::AppLocale::EnUs => format!("Invalid download file response: {e}"),
             })
         })?;
-        let parsed_url = url::Url::parse(file.url.trim()).map_err(|e| {
-            CoreError::InvalidArgument(match locale {
-                crate::i18n::AppLocale::ZhCn => format!("下载 URL 无效：{e}"),
-                crate::i18n::AppLocale::EnUs => format!("Invalid download URL: {e}"),
-            })
-        })?;
-        let is_loopback = parsed_url.scheme() == "http"
-            && matches!(
-                parsed_url.host_str(),
-                Some("127.0.0.1" | "localhost" | "[::1]")
-            );
-        if !is_loopback {
-            return Err(CoreError::InvalidArgument(
-                crate::i18n::pick(
-                    locale,
-                    "Provider 下载文件必须通过 127.0.0.1 回环代理交付",
-                    "Provider download file must be delivered via 127.0.0.1 loopback proxy",
-                )
-                .into(),
-            ));
-        }
+        let parsed_url = validate_provider_download_url(file.url.trim(), locale)?;
 
         let preferences = self.app.settings().snapshot().download_preferences;
         let target_path = available_target_path_for(
@@ -882,6 +885,8 @@ impl CoreDownloadsService {
                 parsed_url.as_str(),
                 SafeFetchOptions {
                     allow_loopback_http: is_loopback_http,
+                    // 直链下载允许明文 HTTP（含重定向每一跳）。
+                    allow_insecure_http: true,
                     max_bytes: usize::MAX,
                     max_redirects: 5,
                 },
@@ -1365,6 +1370,24 @@ mod tests {
     use super::*;
     use crate::app_core::AppCorePaths;
     use tempfile::TempDir;
+
+    #[test]
+    fn direct_download_links_accept_http_and_https_and_reject_other_schemes() {
+        let locale = crate::i18n::AppLocale::ZhCn;
+        for raw in [
+            "https://cdn.example.com/a/b.flac?token=1",
+            "http://search.kuwo.cn/a.mp3",
+            "http://127.0.0.1:31415/dl/token",
+            "https://127.0.0.1/secure",
+        ] {
+            let parsed = validate_provider_download_url(raw, locale)
+                .unwrap_or_else(|e| panic!("{raw} should be accepted: {e}"));
+            assert!(matches!(parsed.scheme(), "http" | "https"));
+        }
+        for raw in ["ftp://example.com/a.mp3", "file:///C:/Windows/win.ini", "javascript:alert(1)", "not a url"] {
+            assert!(validate_provider_download_url(raw, locale).is_err(), "{raw} must be rejected");
+        }
+    }
 
     #[test]
     fn download_quality_parsing_and_sanitization() {
