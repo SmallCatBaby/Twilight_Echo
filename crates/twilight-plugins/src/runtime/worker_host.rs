@@ -8,7 +8,7 @@ use crate::experience::{ExperienceUiSchema, extract_settings_schema};
 use crate::ncm::cache::NcmSongCache;
 use crate::ncm::gateway::PureRustNcmGateway;
 use crate::package::PluginSettingsRepository;
-use crate::proxy::{ProxyAwareHttpClient, SafeFetchOptions, read_response_bounded, validate_remote_url};
+use crate::proxy::{ProxyAwareHttpClient, SafeFetchOptions, read_response_bounded, validate_remote_url_with};
 use crate::runtime::abort::AbortRegistry;
 use crate::runtime::coordinator::PluginRpcCoordinator;
 use crate::runtime::host_api::PluginRuntimeRegistrations;
@@ -664,6 +664,11 @@ impl HostServices for IpcHostServices {
                 .await?;
             Ok(())
         })
+    }
+
+    /// 子进程内的插件读本地文件时转发给父进程执行（父进程拥有文件系统权限）。
+    fn fs_read_text_file(&self, path: String) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async move { self.call("fs_read_text_file", json!({ "path": path })).await })
     }
 
     fn register_ui_contribution(
@@ -2377,7 +2382,7 @@ async fn perform_parent_fetch(
     let parsed=if let Some(binding)=&state.ctx.selfhost {
         let u=url::Url::parse(raw_url).map_err(|_|"服务器接口地址无效".to_owned())?;
         selfhost_generation=Some(binding.authorize(&u,method.as_str(),super::selfhost::Purpose::Api).map_err(|e|e.to_string())?);u
-    } else {validate_remote_url(raw_url,state.ctx.allow_loopback_http).map_err(|e|e.to_string())?};
+    } else {validate_remote_url_with(raw_url,state.ctx.allow_loopback_http,true).map_err(|e|e.to_string())?};
     let mut headers = Vec::new();
     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(headers_json) {
         for item in arr {
@@ -2409,6 +2414,7 @@ async fn perform_parent_fetch(
                 body,
                 SafeFetchOptions {
                     allow_loopback_http: state.ctx.allow_loopback_http,
+                    allow_insecure_http: true,
                     max_bytes: MAX_FETCH_RESPONSE_BYTES,
                     max_redirects: 5,
                 },
@@ -2793,6 +2799,16 @@ async fn dispatch_ipc_host_service(
                 .to_string();
             svc.clipboard_write_text(text).await?;
             Ok(Value::Null)
+        }
+        // 受控本地文本文件读取（需声明 filesystem:read；限 2MB UTF-8 文本）。
+        "fs_read_text_file" => {
+            state.require_permission_err(TwilightPluginPermission::FilesystemRead)?;
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            svc.fs_read_text_file(path).await
         }
         "register_ui_contribution" => {
             state.require_permission_err(TwilightPluginPermission::UiInject)?;

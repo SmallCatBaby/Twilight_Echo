@@ -143,6 +143,11 @@ pub mod async_trait_shim {
         fn clipboard_write_text(&self, _text: String) -> BoxFuture<'_, Result<()>> {
             Box::pin(async { Ok(()) })
         }
+        /// 读取本地文本文件（受控宿主接口，限 2MB、UTF-8 文本、必须为绝对路径）。
+        /// 默认实现在宿主进程内直接读取；worker 模式由 `IpcHostServices` 转发回父进程。
+        fn fs_read_text_file(&self, path: String) -> BoxFuture<'_, Result<Value>> {
+            Box::pin(async move { crate::runtime::host_api::read_local_text_file(&path) })
+        }
         fn register_ui_contribution(
             &self,
             _plugin_id: &str,
@@ -743,6 +748,47 @@ fn parse_ncm_request_path(path_with_query: &str) -> (String, Map<String, Value>)
     (route, Map::new())
 }
 
+/// 本地文本文件读取上限（2MB）。
+pub const MAX_LOCAL_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 受控读取本地文本文件。要求绝对路径、普通文件、大小不超过 2MB、内容为有效 UTF-8。
+pub fn read_local_text_file(raw_path: &str) -> Result<Value> {
+    let target = raw_path
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    if target.is_empty() {
+        return Err(PluginError::InvalidInput("路径不能为空".into()));
+    }
+    let path = PathBuf::from(target);
+    if !path.is_absolute() {
+        return Err(PluginError::InvalidInput(
+            "请提供文件的绝对路径".into(),
+        ));
+    }
+    let meta = fs::metadata(&path)
+        .map_err(|e| PluginError::NotFound(format!("文件不存在或无法读取：{e}")))?;
+    if !meta.is_file() {
+        return Err(PluginError::InvalidInput("目标不是文件".into()));
+    }
+    if meta.len() > MAX_LOCAL_TEXT_FILE_BYTES {
+        return Err(PluginError::InvalidInput(format!(
+            "文件超过 {} 字节上限",
+            MAX_LOCAL_TEXT_FILE_BYTES
+        )));
+    }
+    let bytes = fs::read(&path)
+        .map_err(|e| PluginError::NotFound(format!("文件不存在或无法读取：{e}")))?;
+    let content = String::from_utf8(bytes)
+        .map_err(|_| PluginError::InvalidInput("文件不是有效的 UTF-8 文本".into()))?;
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content).to_string();
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "content": content,
+        "size": meta.len(),
+    }))
+}
+
 fn execute_scoped_storage(
     path: &Path,
     op: &str,
@@ -1037,6 +1083,18 @@ async fn dispatch_host_service(
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(Value::Bool(true))
+        }
+        // 受控本地文本文件读取（需声明 filesystem:read；限 2MB UTF-8 文本）。
+        ("fs", "readTextFile") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemRead)?;
+            let path = args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            svc.fs_read_text_file(path)
+                .await
+                .map_err(|e| e.to_string())
         }
         ("ui", "register") => {
             shared.require_permission(TwilightPluginPermission::UiInject)?;
@@ -1463,6 +1521,9 @@ const JS_HOST_API_BOOTSTRAP: &str = r#"
             async readText() { return unwrapHost(await global.__twilight_host_service_call("clipboard", "readText", "[]")); },
             async writeText(text) { return unwrapHost(await global.__twilight_host_service_call("clipboard", "writeText", JSON.stringify([String(text ?? "")]))); },
         },
+        fs: {
+            async readTextFile(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "readTextFile", JSON.stringify([String(path ?? "")]))); },
+        },
         commands: {
             register(id, handler, meta = {}) {
                 const cmdId = String(id).trim();
@@ -1679,6 +1740,7 @@ const JS_HOST_API_BOOTSTRAP: &str = r#"
         experience: twilight.experience,
         themes: twilight.themes,
         clipboard: twilight.clipboard,
+        fs: twilight.fs,
         providers: twilight.providers,
         mediaProviders: twilight.mediaProviders,
     };
@@ -1784,6 +1846,41 @@ const JS_HOST_API_BOOTSTRAP: &str = r#"
     };
 })(globalThis);
 "#;
+
+#[cfg(test)]
+mod local_file_read_tests {
+    use super::{MAX_LOCAL_TEXT_FILE_BYTES, read_local_text_file};
+
+    /// 受控本地文本文件读取——正常读取、BOM 去除、相对路径/空路径/目录/超限/非 UTF-8 拒绝。
+    #[test]
+    fn read_local_text_file_is_bounded_and_validated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok = tmp.path().join("source.js");
+        std::fs::write(&ok, "\u{feff}globalThis.lx = { name: 'test' }").unwrap();
+        let v = read_local_text_file(&ok.to_string_lossy()).unwrap();
+        assert_eq!(v["content"], "globalThis.lx = { name: 'test' }");
+        assert_eq!(v["path"], ok.to_string_lossy().as_ref());
+        assert_eq!(v["size"], std::fs::metadata(&ok).unwrap().len());
+
+        // 带引号的路径（用户从资源管理器复制路径常见）也能读取。
+        let quoted = format!("\"{}\"", ok.to_string_lossy());
+        assert_eq!(read_local_text_file(&quoted).unwrap()["content"], "globalThis.lx = { name: 'test' }");
+
+        assert!(read_local_text_file("").is_err());
+        assert!(read_local_text_file("relative/source.js").is_err());
+        assert!(read_local_text_file(&tmp.path().to_string_lossy()).is_err());
+        assert!(read_local_text_file(&tmp.path().join("missing.js").to_string_lossy()).is_err());
+
+        let big = tmp.path().join("big.js");
+        std::fs::write(&big, vec![b'a'; MAX_LOCAL_TEXT_FILE_BYTES as usize + 1]).unwrap();
+        let err = read_local_text_file(&big.to_string_lossy()).unwrap_err().to_string();
+        assert!(err.contains("上限"), "unexpected error: {err}");
+
+        let binary = tmp.path().join("binary.js");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        assert!(read_local_text_file(&binary.to_string_lossy()).is_err());
+    }
+}
 
 #[cfg(test)]
 mod library_registration_permissions {
