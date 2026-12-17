@@ -1437,6 +1437,105 @@ mod tests {
             .unwrap();
         assert_eq!(svc.resolve_target_root(None).unwrap(), dl_dir);
     }
+    /// 下载直链拉流（open_safe_stream）必须对 QQ 音乐 CDN 域名带 y.qq.com Referer 与浏览器 UA；
+    /// 本地代理夹具对缺失请求头的请求返回 403，完整走 TwilightRuntime 下载链路并校验产物。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_download_of_qq_cdn_direct_link_sends_platform_referer() {
+        use crate::{TwilightRuntime, TwilightRuntimeConfig};
+        use twilight_plugins::proxy::{ProxyConfig as PluginProxyConfig, ProxyMode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dl = root.join("downloads");
+        let bundle = root.join("bundled");
+        let plug = bundle.join("fixture");
+        for p in [&dl, &plug] { std::fs::create_dir_all(p).unwrap(); }
+
+        // Tiny PCM WAV so the post-download metadata pass recognizes a real audio file.
+        let mut wav = b"RIFF".to_vec();
+        let size = 4800u32 * 2;
+        wav.extend((36 + size).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(48000u32.to_le_bytes());
+        wav.extend(96000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(size.to_le_bytes());
+        wav.resize(44 + size as usize, 0);
+
+        // Local forward-proxy/CDN fixture: answers 403 unless the QQ platform Referer and a browser UA are present.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_server = seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let seen = seen_server.clone();
+                let wav = wav.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut block = [0u8; 2048];
+                    while !raw.windows(4).any(|v| v == b"\r\n\r\n") {
+                        let n = socket.read(&mut block).await.unwrap_or(0);
+                        if n == 0 || raw.len() > 65536 { return; }
+                        raw.extend_from_slice(&block[..n]);
+                    }
+                    let header = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                    seen.lock().unwrap().push(header.clone());
+                    let has_referer = header.contains("referer: https://y.qq.com/");
+                    let has_ua = header.contains("user-agent: mozilla/5.0");
+                    if !(has_referer && has_ua) {
+                        let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav.len());
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&wav).await;
+                });
+            }
+        });
+
+        // Provider reports a QQ Music CDN-shaped direct link. Routing the runtime through the
+        // local proxy fixture lets the test observe the real request headers without touching the network.
+        let manifest = serde_json::json!({"id":"com.example.qq-download","version":"1.0.0","type":["provider"],"name":"QQ download fixture","description":"Local fixture","author":"QA","license":"MIT","main":"index.mjs","engines":{"twilightEcho":">=0.20.0"},"apiVersion":4,"permissions":["network"]}).to_string();
+        std::fs::write(plug.join("plugin.json"), manifest).unwrap();
+        let js = format!(r#"export async function activate(c){{await c.twilight.providers.register({{id:'qqdl',name:'QQ download fixture',capabilities:['download'],createDownload:async r=>({{jobId:r.track.id,status:'ready',fileName:'qq-track.wav'}}),getDownloadStatus:async()=>({{jobId:'j',status:'ready',fileName:'qq-track.wav'}}),getDownloadFile:async()=>({{url:'http://isure.stream.qqmusic.qq.com/C400001Qu4I30eVFY.m4a?vkey=abc',fileName:'qq-track.wav'}})}})}}"#);
+        std::fs::write(plug.join("index.mjs"), js).unwrap();
+
+        let mut cfg = TwilightRuntimeConfig::isolated(root.join("profile"), None);
+        cfg.bundled_plugins_dir = Some(bundle.clone());
+        cfg.auto_activate_bundled_providers = false;
+        cfg.proxy = Some(PluginProxyConfig { mode: ProxyMode::Custom, custom_url: Some(format!("http://{proxy_addr}")), ..Default::default() });
+        let rt = TwilightRuntime::bootstrap(cfg).await.unwrap();
+        rt.plugin_manager().ensure_plugin_active("com.example.qq-download").await.unwrap();
+        rt.app().update_settings(|s| s.download_folder = dl.to_string_lossy().into_owned()).unwrap();
+
+        let task = rt.downloads().create("qqdl".into(), serde_json::json!({"id":"qqdl:1","title":"QQ Track","artist":"QA","album":"fixture"}), ProviderDownloadQuality::Lossless, None).await.unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let done = loop {
+            assert!(std::time::Instant::now() < until, "download stalled");
+            let s = rt.downloads().get(&task.id).unwrap();
+            if s.status.is_terminal() { break s; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        };
+        let used = seen.lock().unwrap().clone();
+        let _ = server;
+        assert!(!used.is_empty(), "download never reached the proxy fixture");
+        for hop in &used {
+            assert!(hop.contains("referer: https://y.qq.com/"), "download request missing QQ Referer: {hop}");
+            assert!(hop.contains("user-agent: mozilla/5.0"), "download request missing browser UA: {hop}");
+        }
+        assert_eq!(done.status, ProviderDownloadStatus::Completed, "download failed: {:?}", done.error);
+        let output = done.target_path.clone().unwrap();
+        assert_eq!(std::fs::metadata(&output).unwrap().len(), 44 + size as u64);
+        rt.shutdown_async().await.unwrap();
+    }
 }
 
 #[cfg(test)]
