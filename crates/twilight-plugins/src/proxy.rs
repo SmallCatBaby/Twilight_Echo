@@ -703,11 +703,12 @@ impl ProxyAwareHttpClient {
         // QQ 0.4.7 tests each quality before selecting it. Only the status of its
         // exact, credential-free probe may cross the native audio boundary.
         use crate::runtime::official_transport::Provider;
+        let probe_headers = headers_for(&current);
         if self.provider_scope == Some(Provider::QqMusic)
             && Provider::QqMusic.media(&current)
             && method == Method::GET
             && body.is_none()
-            && matches!(headers, [(k, v)] if k.eq_ignore_ascii_case("range") && v == "bytes=0-0")
+            && matches!(probe_headers.as_slice(), [(k, v)] if k.eq_ignore_ascii_case("range") && v == "bytes=0-0")
         {
             use reqwest::ResponseBuilderExt as _;
             let grant = crate::mv_media::GrantedMedia::official_audio(
