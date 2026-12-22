@@ -700,6 +700,27 @@ impl ProxyAwareHttpClient {
             opts.allow_insecure_http,
         )?;
 
+        // QQ 0.4.7 tests each quality before selecting it. Only the status of its
+        // exact, credential-free probe may cross the native audio boundary.
+        use crate::runtime::official_transport::Provider;
+        if self.provider_scope == Some(Provider::QqMusic)
+            && Provider::QqMusic.media(&current)
+            && method == Method::GET
+            && body.is_none()
+            && matches!(headers, [(k, v)] if k.eq_ignore_ascii_case("range") && v == "bytes=0-0")
+        {
+            use reqwest::ResponseBuilderExt as _;
+            let grant = crate::mv_media::GrantedMedia::official_audio(
+                self, Provider::QqMusic, &[current.to_string()], "", "Mozilla/5.0",
+            )
+            .ok_or_else(|| PluginError::Security("invalid QQ audio probe".into()))?;
+            let status = grant.probe_status().await
+                .map_err(|_| PluginError::Network("QQ audio unavailable".into()))?;
+            return http::Response::builder().url(current).status(status)
+                .body(reqwest::Body::default()).map(Into::into)
+                .map_err(|e| PluginError::Runtime(e.to_string()));
+        }
+
         for hop in 0..=opts.max_redirects {
             if self.provider_scope.is_some_and(|p|!p.api(&current)) {
                 return Err(PluginError::Security("API destination outside the provider grant".into()))
@@ -710,7 +731,8 @@ impl ProxyAwareHttpClient {
                 .await?;
 
             let status = resp.status();
-            if status.is_redirection() {
+            // 304 is the response to a conditional GET, not a redirect.
+            if matches!(status.as_u16(), 301..=303 | 307 | 308) {
                 if hop >= opts.max_redirects {
                     return Err(PluginError::Security(format!(
                         "exceeded max redirects ({})",

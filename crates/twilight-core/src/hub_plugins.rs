@@ -21,7 +21,7 @@ use twilight_plugins::{
     TwilightPluginInstallPreview, TwilightPluginManifest, TwilightUiContribution,
     TwilightUiContributionKind, compare_semver,
     compute_index_entry_fingerprint, extract_settings_schema,
-    inspect_official_plugin_compatibility, is_compatible_version_range,
+    inspect_manifest_compatibility, is_compatible_version_range,
     normalize_plugin_settings_values, origin_of_url,
 };
 
@@ -445,7 +445,7 @@ impl TwilightRuntime {
                     .cloned()
                     .collect();
                 let (compatibility_badge, compatibility_note) =
-                    match inspect_official_plugin_compatibility(&pid) {
+                    match inspect_manifest_compatibility(&descriptor.manifest) {
                         Some((b, n)) => (Some(b.to_string()), Some(n.to_string())),
                         None => (None, None),
                     };
@@ -648,9 +648,9 @@ impl TwilightRuntime {
         plugin_id: &str,
     ) -> CoreResult<TwilightPluginInstallPreview> {
         let locale = self.app().resolved_locale();
-        let (origin, raw_entry) = self
+        let (index_url, raw_entry) = self
             .plugin_index
-            .find_raw_entry(plugin_id)?
+            .find_entry_with_index_url(plugin_id)?
             .ok_or_else(|| {
                 CoreError::Plugin(PluginError::NotFound(match locale {
                     crate::i18n::AppLocale::ZhCn => format!("插件市场中未找到 `{plugin_id}`"),
@@ -677,7 +677,7 @@ impl TwilightRuntime {
             .download_verified_package(
                 &self.http,
                 &raw_entry,
-                &origin,
+                &index_url,
                 Some(&expected_fp),
                 true,
                 &dest_tep,
@@ -743,7 +743,7 @@ impl TwilightRuntime {
                 raw_entry
                     .get("sourceUrl")
                     .and_then(Value::as_str)
-                    .unwrap_or(&origin)
+                    .unwrap_or(&index_url)
                     .to_string(),
                 Some(verified.sha256),
                 sig_status,
