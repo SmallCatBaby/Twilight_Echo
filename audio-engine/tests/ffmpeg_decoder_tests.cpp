@@ -185,63 +185,6 @@ void assertWavPackDsdDetectionUsesBlockFlag() {
   assert(!ffmpeg::wavPackHeaderIsDsd(header.data(), header.size()));
 }
 
-void assertHttpOpenHeadersFollowPlatformOrigin() {
-  const auto headersFor = [](const std::string& source) { return ffmpeg::buildHttpOpenHeaders(source); };
-  const auto hasReferer = [](const std::string& headers, const std::string& expected) {
-    return headers.find("Referer: " + expected + "\r\n") != std::string::npos;
-  };
-  // QQ Music CDN hosts: playback through FFmpeg must carry the y.qq.com Referer.
-  for (const std::string source : {
-           std::string("https://isure.stream.qqmusic.qq.com/C400001Qu4I30eVFY.m4a?vkey=abc&guid=1"),
-           std::string("http://ws.stream.qqmusic.qq.com/M500001Qu4I30eVFY.mp3?vkey=abc"),
-           std::string("https://aqqmusic.tc.qq.com/amobile.music.tc.qq.com/C400001.m4a?vkey=abc"),
-           std::string("https://isure.stream.qqmusic.qq.com:443/C400001.m4a?vkey=abc"),
-           std::string("https://dl.stream.qqmusic.qq.com/C400001.flac"),
-           std::string("https://music.gtimg.cn/audio/foo.flac"),
-           std::string("https://QQMUSIC.QQ.COM/C400001.m4a"),
-           std::string("https://user:pass@isure.stream.qqmusic.qq.com/C400001.m4a"),
-       }) {
-    const std::string headers = headersFor(source);
-    assert(headers.find("Accept: */*\r\n") != std::string::npos);
-    assert(headers.find("Accept-Language: zh-CN,zh;q=0.9,en;q=0.8\r\n") != std::string::npos);
-    assert(hasReferer(headers, "https://y.qq.com/"));
-  }
-  // Existing platforms keep their own origin hint.
-  for (const std::string source : {
-           std::string("https://m701.music.126.net/20260101/abc/123.mp3"),
-           std::string("http://m10.music.126.net/x/a.mp3"),
-           std::string("https://music.163.com/song/media/outer/url?id=1.mp3"),
-           // Any host under the NetEase CDN suffix keeps the NetEase origin hint.
-           std::string("https://fakemusic.126.net/track.mp3"),
-       }) {
-    assert(hasReferer(headersFor(source), "https://music.163.com/"));
-  }
-  for (const std::string source : {
-           std::string("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/01/02/123.m4s"),
-           std::string("https://i0.hdslb.com/bfs/archive/abc.jpg"),
-       }) {
-    assert(hasReferer(headersFor(source), "https://www.bilibili.com/"));
-  }
-  assert(hasReferer(headersFor("https://webfs.tx.kugou.com/20260101/abc/v2/xyz.ogg"), "https://www.kugou.com/"));
-  // Links that work without a Referer, and spoofed look-alike hosts, stay untouched.
-  for (const std::string source : {
-           std::string("https://cdn.example.com/audio/track.mp3"),
-           std::string("https://y.qq.com.evil.example/track.mp3"),
-           std::string("https://notqq.com/track.mp3"),
-           std::string("https://qq.com.evil.example/track.mp3"),
-           std::string("https://music.163.com.example/track.mp3"),
-           std::string("https://kugou.com.example/track.mp3"),
-           std::string("ftp://isure.stream.qqmusic.qq.com/track.mp3"),
-           std::string("D:\\Music\\track.flac"),
-           std::string("twilight-provider://audio/entry"),
-           std::string("https:///no-host"),
-       }) {
-    const std::string headers = headersFor(source);
-    assert(headers.find("Referer:") == std::string::npos);
-    assert(headers == "Accept: */*\r\nAccept-Language: zh-CN,zh;q=0.9,en;q=0.8\r\n");
-  }
-}
-
 void assertDecoderReportsPcm(const std::string& name, int bitsPerSample) {
   const auto fixture = writePcmWavFixture({name, 48000, 2, bitsPerSample, 32, false});
   FFmpegDecoder decoder;
@@ -921,23 +864,6 @@ int main(int argc,char** argv) try {
   if(argc==3 && std::string(argv[1])=="--precise-seek-probe") {
     assertPreciseSeekMatchesExternalPcm(argv[2]);return 0;
   }
-  if (argc == 2 && std::string(argv[1]) == "--http-open-headers-probe") {
-    assertHttpOpenHeadersFollowPlatformOrigin();
-    std::cout << "PASS platform Referer mapping for FFmpeg open headers\n";
-    return 0;
-  }
-  if (argc == 3 && std::string(argv[1]) == "--http-open-probe") {
-    FFmpegDecoder decoder;
-    std::string error;
-    if (!decoder.open(argv[2], &error)) {
-      std::fprintf(stderr, "open failed: %s\n", error.c_str());
-      return 1;
-    }
-    std::cout << "PASS opened remote source codec=" << decoder.streamInfo().codec
-              << " rate=" << decoder.streamInfo().sourceFormat.sampleRate << "\n";
-    decoder.close();
-    return 0;
-  }
 #else
   if (argc == 3 && std::string(argv[1]).rfind("--network-", 0) == 0) {
     std::cerr << "Network stall probes require a real FFmpeg build\n";
@@ -948,7 +874,6 @@ int main(int argc,char** argv) try {
   assertDecoderInt24AppendAvoidsUnalignedInt32Reads();
   assertDecoderContinuesWhenResamplerOutputsNoSamples();
   assertWavPackDsdDetectionUsesBlockFlag();
-  assertHttpOpenHeadersFollowPlatformOrigin();
   assertDecoderTailZeroHelperPreservesCopiedFrames();
   assertDecoderDirectPendingHelperShrinksToActualSamples();
 #if defined(TAE_HAS_FFMPEG)

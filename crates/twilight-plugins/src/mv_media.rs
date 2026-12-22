@@ -102,7 +102,7 @@ fn secure_ncm_audio(url: &Url) -> Option<Url> {
     secure.set_scheme("https").ok()?;
     Some(secure)
 }
-pub(crate) fn origin_hint(url: &Url) -> Option<&'static str> {
+fn origin_hint(url: &Url) -> Option<&'static str> {
     let h = url.host_str()?.trim_end_matches('.');
     let belongs = |s: &str| h == s || h.strip_suffix(s).is_some_and(|p| p.ends_with('.'));
     if ["bilibili.com", "bilivideo.com", "bilivideo.cn", "hdslb.com"]

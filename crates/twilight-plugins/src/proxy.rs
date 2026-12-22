@@ -61,28 +61,6 @@ fn media_retry_direct(source: ProxySource, status: Option<reqwest::StatusCode>) 
         && status.is_none_or(|s| s.is_client_error() || s.is_server_error())
 }
 
-/// Browser-like client identity for host media transfers. Mirrors the User-Agent sent by
-/// the native decoder and the seekable provider media reader.
-pub const MEDIA_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
-
-/// Headers for one media download hop: a browser-like client identity plus the platform
-/// Referer for known CDN hosts (QQ Music, NetEase, Bilibili, Kugou), matching the native
-/// decoder's `buildHttpOpenHeaders()`. Hosts outside the platform table receive no Referer.
-pub fn media_stream_headers(url: &Url) -> Vec<(String, String)> {
-    let mut headers = vec![
-        ("User-Agent".to_string(), MEDIA_BROWSER_USER_AGENT.to_string()),
-        ("Accept".to_string(), "*/*".to_string()),
-        (
-            "Accept-Language".to_string(),
-            "zh-CN,zh;q=0.9,en;q=0.8".to_string(),
-        ),
-    ];
-    if let Some(referer) = crate::mv_media::origin_hint(url) {
-        headers.push(("Referer".to_string(), referer.to_string()));
-    }
-    headers
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyConfig {
@@ -555,10 +533,8 @@ impl ProxyAwareHttpClient {
         raw_url: &str,
         opts: SafeFetchOptions,
     ) -> Result<Response> {
-        // Direct media downloads go to CDNs that reject bare clients. Recompute the browser
-        // UA and platform Referer for every hop so a redirect onto a platform CDN is covered.
         let resp = self
-            .send_following_redirects(Method::GET, raw_url, media_stream_headers, None, opts)
+            .send_with_redirects(Method::GET, raw_url, &[], None, opts)
             .await?;
         if !resp.status().is_success() {
             return Err(PluginError::Network(format!(
@@ -671,29 +647,12 @@ impl ProxyAwareHttpClient {
 
     pub async fn send_with_redirects(
         &self,
-        method: Method,
-        raw_url: &str,
-        headers: &[(String, String)],
-        body: Option<Vec<u8>>,
-        opts: SafeFetchOptions,
-    ) -> Result<Response> {
-        self.send_following_redirects(method, raw_url, |_| headers.to_vec(), body, opts)
-            .await
-    }
-
-    /// Shared redirect-following GET/POST transport. `headers_for` builds the request headers
-    /// for each hop's validated destination URL.
-    async fn send_following_redirects<F>(
-        &self,
         mut method: Method,
         raw_url: &str,
-        headers_for: F,
+        headers: &[(String, String)],
         mut body: Option<Vec<u8>>,
         opts: SafeFetchOptions,
-    ) -> Result<Response>
-    where
-        F: Fn(&Url) -> Vec<(String, String)>,
-    {
+    ) -> Result<Response> {
         let mut current = validate_remote_url_with(
             raw_url,
             opts.allow_loopback_http,
@@ -703,12 +662,11 @@ impl ProxyAwareHttpClient {
         // QQ 0.4.7 tests each quality before selecting it. Only the status of its
         // exact, credential-free probe may cross the native audio boundary.
         use crate::runtime::official_transport::Provider;
-        let probe_headers = headers_for(&current);
         if self.provider_scope == Some(Provider::QqMusic)
             && Provider::QqMusic.media(&current)
             && method == Method::GET
             && body.is_none()
-            && matches!(probe_headers.as_slice(), [(k, v)] if k.eq_ignore_ascii_case("range") && v == "bytes=0-0")
+            && matches!(headers, [(k, v)] if k.eq_ignore_ascii_case("range") && v == "bytes=0-0")
         {
             use reqwest::ResponseBuilderExt as _;
             let grant = crate::mv_media::GrantedMedia::official_audio(
@@ -726,9 +684,8 @@ impl ProxyAwareHttpClient {
             if self.provider_scope.is_some_and(|p|!p.api(&current)) {
                 return Err(PluginError::Security("API destination outside the provider grant".into()))
             }
-            let hop_headers = headers_for(&current);
             let resp = self
-                .send_once(method.clone(), &current, &hop_headers, body.as_deref(), None)
+                .send_once(method.clone(), &current, headers, body.as_deref(), None)
                 .await?;
 
             let status = resp.status();
@@ -1016,171 +973,8 @@ pub async fn read_stream_bounded_to_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MEDIA_BROWSER_USER_AGENT, ProxyAwareHttpClient, ProxyConfig, ProxyMode, ProxySource,
-        SafeFetchOptions, media_retry_direct, media_stream_headers, validate_remote_url,
-        validate_remote_url_with,
-    };
+    use super::{ProxySource, media_retry_direct, validate_remote_url, validate_remote_url_with};
     use reqwest::StatusCode;
-    use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-        headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// 下载直链（open_safe_stream）每一跳必须带浏览器 UA；QQ 音乐 CDN 域名带 y.qq.com Referer。
-    #[test]
-    fn media_download_headers_cover_qq_cdn_and_other_platforms() {
-        for raw in [
-            "https://isure.stream.qqmusic.qq.com/C400001Qu4I30eVFY.m4a?vkey=abc&guid=1",
-            "http://ws.stream.qqmusic.qq.com/M500001Qu4I30eVFY.mp3?vkey=abc",
-            "https://aqqmusic.tc.qq.com/amobile.music.tc.qq.com/C400001.m4a?vkey=abc",
-            "https://isure.stream.qqmusic.qq.com:443/C400001.m4a?vkey=abc",
-            "https://dl.stream.qqmusic.qq.com/C400001.flac",
-            "https://music.gtimg.cn/audio/foo.flac",
-            "https://QQMUSIC.QQ.COM/C400001.m4a",
-        ] {
-            let url = url::Url::parse(raw).unwrap();
-            let headers = media_stream_headers(&url);
-            assert_eq!(header_value(&headers, "User-Agent"), Some(MEDIA_BROWSER_USER_AGENT), "{raw}");
-            assert_eq!(header_value(&headers, "Accept"), Some("*/*"), "{raw}");
-            assert_eq!(header_value(&headers, "Accept-Language"), Some("zh-CN,zh;q=0.9,en;q=0.8"), "{raw}");
-            assert_eq!(header_value(&headers, "Referer"), Some("https://y.qq.com/"), "{raw}");
-        }
-        for (raw, expected) in [
-            ("https://m701.music.126.net/20260101/abc/123.mp3", "https://music.163.com/"),
-            ("https://m10.music.126.net/x/a.mp3", "https://music.163.com/"),
-            // 与 origin_hint() 既有语义一致：任意 *.126.net 主机都带网易云 Referer。
-            ("https://fakemusic.126.net/track.mp3", "https://music.163.com/"),
-            ("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/01/02/123.m4s", "https://www.bilibili.com/"),
-            ("https://webfs.tx.kugou.com/20260101/abc/v2/xyz.ogg", "https://www.kugou.com/"),
-        ] {
-            let url = url::Url::parse(raw).unwrap();
-            let headers = media_stream_headers(&url);
-            assert_eq!(header_value(&headers, "Referer"), Some(expected), "{raw}");
-        }
-        // 普通域名、伪造后缀域名不带 Referer，但仍有浏览器 UA（不带 Referer 也能成功的链接不受影响）。
-        for raw in [
-            "https://cdn.example.com/audio/track.mp3",
-            "https://y.qq.com.evil.example/track.mp3",
-            "https://notqq.com/track.mp3",
-            "https://qq.com.evil.example/track.mp3",
-            "https://music.163.com.example/track.mp3",
-            "https://kugou.com.example/track.mp3",
-        ] {
-            let url = url::Url::parse(raw).unwrap();
-            let headers = media_stream_headers(&url);
-            assert_eq!(header_value(&headers, "User-Agent"), Some(MEDIA_BROWSER_USER_AGENT), "{raw}");
-            assert!(header_value(&headers, "Referer").is_none(), "{raw}");
-        }
-    }
-
-    type Reply = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
-    async fn media_fixture(reply: Reply) -> (ProxyAwareHttpClient, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = ProxyConfig {
-            mode: ProxyMode::Custom,
-            custom_url: Some(format!("http://{}", listener.local_addr().unwrap())),
-            no_proxy: Some("localhost".into()),
-            ..Default::default()
-        };
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let log = requests.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let reply = reply.clone();
-                let log = log.clone();
-                tokio::spawn(async move {
-                    let mut raw = Vec::new();
-                    let mut block = [0u8; 2048];
-                    while !raw.windows(4).any(|v| v == b"\r\n\r\n") {
-                        let n = socket.read(&mut block).await.unwrap_or(0);
-                        if n == 0 || raw.len() > 32768 { return; }
-                        raw.extend_from_slice(&block[..n]);
-                    }
-                    let header = String::from_utf8(raw).unwrap().to_ascii_lowercase();
-                    log.lock().unwrap().push(header.clone());
-                    let _ = socket.write_all(&reply(&header)).await;
-                });
-            }
-        });
-        (ProxyAwareHttpClient::new(config).unwrap(), requests, task)
-    }
-    fn media_response(status: &str, headers: &str, data: &[u8]) -> Vec<u8> {
-        let mut r = format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}\r\n").into_bytes();
-        r.extend_from_slice(data);
-        r
-    }
-    fn download_options() -> SafeFetchOptions {
-        SafeFetchOptions {
-            allow_loopback_http: true,
-            allow_insecure_http: true,
-            max_bytes: usize::MAX,
-            max_redirects: 5,
-        }
-    }
-
-    /// open_safe_stream 实际发出的请求：QQ 域名带 Referer/UA，重定向到其它平台后按新域名重算请求头。
-    #[tokio::test]
-    async fn open_safe_stream_sends_platform_referer_and_refreshes_on_redirect() {
-        let (http, log, server) = media_fixture(Arc::new(|h: &str| {
-            if h.starts_with("get http://first.qq.com/start ") {
-                return media_response("302 Found", "Location: http://m701.music.126.net/audio/track.mp3?sig=1\r\nContent-Length: 0\r\n", &[]);
-            }
-            media_response("200 OK", "Content-Type: audio/mpeg\r\nContent-Length: 5\r\n", b"HELLO")
-        })).await;
-        let mut resp = http
-            .open_safe_stream("http://first.qq.com/start", download_options())
-            .await
-            .unwrap();
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.unwrap() {
-            body.extend_from_slice(&chunk);
-        }
-        assert_eq!(body, b"HELLO");
-        let used = log.lock().unwrap();
-        assert_eq!(used.len(), 2, "two hops expected, got {}", used.len());
-        for hop in used.iter() {
-            assert!(hop.contains("user-agent: mozilla/5.0"), "browser UA missing: {hop}");
-            assert!(hop.contains("accept: */*"), "Accept missing: {hop}");
-        }
-        assert!(used[0].contains("referer: https://y.qq.com/"), "first hop missing QQ Referer: {}", used[0]);
-        // 重定向到网易云 CDN 后，下一跳按新域名换成 music.163.com，而不是沿用第一跳的 Referer。
-        assert!(used[1].contains("referer: https://music.163.com/"), "redirected hop should switch to NetEase Referer: {}", used[1]);
-        assert!(!used[1].contains("y.qq.com"), "redirected hop kept stale QQ Referer: {}", used[1]);
-        server.abort();
-    }
-
-    /// 不带平台域名的链接不附加 Referer；重定向到 QQ CDN 后下一跳自动补上 Referer。
-    #[tokio::test]
-    async fn open_safe_stream_adds_referer_when_redirect_lands_on_platform_cdn() {
-        let (http, log, server) = media_fixture(Arc::new(|h: &str| {
-            if h.starts_with("get http://cdn.example.com/start ") {
-                return media_response("302 Found", "Location: http://isure.stream.qqmusic.qq.com/C400001.m4a?vkey=abc\r\nContent-Length: 0\r\n", &[]);
-            }
-            media_response("200 OK", "Content-Type: audio/mp4\r\nContent-Length: 4\r\n", b"DATA")
-        })).await;
-        let mut resp = http
-            .open_safe_stream("http://cdn.example.com/start", download_options())
-            .await
-            .unwrap();
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.unwrap() {
-            body.extend_from_slice(&chunk);
-        }
-        assert_eq!(body, b"DATA");
-        let used = log.lock().unwrap();
-        assert_eq!(used.len(), 2);
-        assert!(!used[0].contains("referer:"), "non-platform host must not get a Referer: {}", used[0]);
-        assert!(used[0].contains("user-agent: mozilla/5.0"), "browser UA missing: {}", used[0]);
-        assert!(used[1].contains("referer: https://y.qq.com/"), "platform hop missing Referer: {}", used[1]);
-        server.abort();
-    }
 
     /// 默认策略不变（拒绝明文 HTTP）；显式开启 allow_insecure_http 后放行任意主机明文 HTTP。
     #[test]

@@ -3,73 +3,12 @@
 #include "../core/AudioTypes.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
-#include <string>
 #include <vector>
 
 namespace twilight::audio::ffmpeg {
-
-// Platform CDNs reject bare clients: they expect the site Referer that normally serves the
-// media. Keep this host table in sync with origin_hint() in crates/twilight-plugins/src/mv_media.rs
-// (official media grants, covers, MV) and the third-party direct-download client in proxy.rs.
-inline std::string httpRefererForUrl(const std::string& source) {
-  const size_t schemeEnd = source.find("://");
-  if (schemeEnd == std::string::npos) return {};
-  std::string scheme = source.substr(0, schemeEnd);
-  std::transform(scheme.begin(), scheme.end(), scheme.begin(),
-                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-  if (scheme != "http" && scheme != "https") return {};
-
-  const size_t authorityBegin = schemeEnd + 3;
-  size_t authorityEnd = source.find_first_of("/?#", authorityBegin);
-  if (authorityEnd == std::string::npos) authorityEnd = source.size();
-  size_t hostBegin = authorityBegin;
-  const size_t at = source.find('@', authorityBegin);
-  if (at != std::string::npos && at < authorityEnd) hostBegin = at + 1;
-  size_t hostEnd = authorityEnd;
-  if (hostBegin < hostEnd && source[hostBegin] == '[') {
-    const size_t close = source.find(']', hostBegin);
-    if (close == std::string::npos || close >= hostEnd) return {};
-    hostEnd = close + 1;
-  } else {
-    const size_t colon = source.find(':', hostBegin);
-    if (colon != std::string::npos && colon < hostEnd) hostEnd = colon;
-  }
-  if (hostBegin >= hostEnd) return {};
-  std::string host = source.substr(hostBegin, hostEnd - hostBegin);
-  std::transform(host.begin(), host.end(), host.begin(),
-                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-  while (!host.empty() && host.back() == '.') host.pop_back();
-  if (host.empty()) return {};
-
-  const auto belongs = [&](const char* domain) {
-    const std::string suffix(domain);
-    return host == suffix ||
-           (host.size() > suffix.size() &&
-            host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0 &&
-            host[host.size() - suffix.size() - 1] == '.');
-  };
-  if (belongs("bilibili.com") || belongs("bilivideo.com") || belongs("bilivideo.cn") ||
-      belongs("hdslb.com")) {
-    return "https://www.bilibili.com/";
-  }
-  if (belongs("163.com") || belongs("126.net")) return "https://music.163.com/";
-  if (belongs("qq.com") || belongs("gtimg.cn")) return "https://y.qq.com/";
-  if (belongs("kugou.com")) return "https://www.kugou.com/";
-  return {};
-}
-
-// FFmpeg expects CRLF-terminated header lines in the "headers" option. The browser-like
-// User-Agent is passed separately through the "user_agent" open option.
-inline std::string buildHttpOpenHeaders(const std::string& source) {
-  std::string headers = "Accept: */*\r\nAccept-Language: zh-CN,zh;q=0.9,en;q=0.8\r\n";
-  const std::string referer = httpRefererForUrl(source);
-  if (!referer.empty()) headers += "Referer: " + referer + "\r\n";
-  return headers;
-}
 
 // The WavPack block flag distinguishes DSD from both integer and floating PCM.
 // FFmpeg decodes WavPack DSD to PCM but keeps AV_CODEC_ID_WAVPACK for the source.
