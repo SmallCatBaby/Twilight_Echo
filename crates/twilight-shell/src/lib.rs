@@ -12,6 +12,8 @@ pub mod hifi_output;
 mod hifi_surface;
 pub mod hub_pages;
 pub mod html_experience;
+#[cfg(target_os = "linux")]
+pub mod remote_page;
 pub mod metrics;
 pub mod player_bar;
 pub mod shell_grid;
@@ -120,6 +122,11 @@ pub struct AppShellView {
     pub default_home_ambient_allowed:bool,
     pub background_image: Option<String>,
     pub wallpaper_video:Option<Arc<twilight_gpu_fx::MvVideoSurface>>,
+    /// The interactive wallpaper, placed over the content exactly where Windows puts its child window.
+    #[cfg(target_os="linux")]
+    pub wallpaper_page:Option<(std::rc::Rc<remote_page::RemotePage>,gpui::FocusHandle)>,
+    #[cfg(target_os="macos")]
+    pub wallpaper_page:Option<gpui::NativeView>,
     pub background_bitmap: Option<WallpaperImageBitmap>,
     pub background_effect: twilight_theme::AppBackgroundEffect,
     sidebar_motion: sidebar_motion::SidebarMotion,
@@ -198,6 +205,8 @@ impl AppShellView {
             background_color: None,default_home_ambient_allowed:true,
             background_image: None,
             wallpaper_video:None,
+            #[cfg(any(target_os="linux",target_os="macos"))]
+            wallpaper_page:None,
             background_bitmap: None,
             background_effect: twilight_theme::AppBackgroundEffect::default(),
             sidebar_motion: Default::default(),
@@ -237,9 +246,7 @@ impl AppShellView {
         let custom_pb_opt = geom.custom_grid.as_ref().map(|g| g.player_bar);
         !geom.player_bar.presentation.hidden
             && self.model.window.has_player_bar
-            && !(self.model.window.immersive
-                && self.model.window.mv_cinema_active
-                && !self.model.window.mv_cinema_revealed)
+            && !self.model.window.hides_chrome()
             && custom_pb_opt.is_none_or(|pb| pb.is_some())
     }
 
@@ -262,11 +269,7 @@ impl AppShellView {
             model.playing_page_visibility,
             model.window.immersive,
         );
-        if presentation.hidden
-            || (model.window.immersive
-                && model.window.mv_cinema_active
-                && !model.window.mv_cinema_revealed)
-        {
+        if presentation.hidden || model.window.hides_chrome() {
             return false;
         }
         if self
@@ -466,7 +469,6 @@ impl AppShellView {
                 vw,
                 vh,
                 player_bar.bounds,
-                player_bar.visualizer_stage_height_px > 0.0,
             );
             // The standard bar is centered inside a wider shell. Its queue
             // drawer aligns to that shell's right:18px, not the bar's edge.
@@ -536,26 +538,32 @@ impl Render for AppShellView {
             self.model.window.height = vh;
             self.sync_ui_metrics();
         }
-        ActiveThemeState::sync_media_environment(window, self.theme_override.as_ref(), cx);
-        let mut active_theme = ActiveThemeState::media_theme_for_window(window,cx).cloned()
-            .or_else(|| self.theme_override.clone()).or_else(|| ActiveThemeState::source_for_window(window,cx).cloned());
-        if let Some(theme)=active_theme.as_ref(){
-            let page=if self.model.window.immersive{"player"}else{match self.model.title_surface{
-                crate::title_bar::TitleSurfaceKind::Settings=>"settings",
-                crate::title_bar::TitleSurfaceKind::Streaming=>"streaming",
-                crate::title_bar::TitleSurfaceKind::Default=>"local",
-            }};
-            ActiveThemeState::sync_liquid_environment(window,theme,page,self.background_color.as_deref(),self.background_image.as_deref(),self.background_bitmap.as_ref(),cx);
-            active_theme=ActiveThemeState::liquid_theme_for_window(window,cx).cloned();
-        }
+        let page = if self.model.window.immersive {
+            "player"
+        } else {
+            match self.model.title_surface {
+                crate::title_bar::TitleSurfaceKind::Settings => "settings",
+                crate::title_bar::TitleSurfaceKind::Streaming => "streaming",
+                crate::title_bar::TitleSurfaceKind::Default => "local",
+            }
+        };
+        let active_theme = ActiveThemeState::shell_theme(
+            window,
+            self.theme_override.as_ref(),
+            page,
+            self.background_color.as_deref(),
+            self.background_image.as_deref(),
+            self.background_bitmap.as_ref(),
+            cx,
+        );
         let preview_layer = self.preview_layer.unwrap_or(ShellPreviewLayer::All);
         let show_layer = |layer| preview_layer == ShellPreviewLayer::All || (preview_layer==ShellPreviewLayer::AllWithoutPlayer && layer!=ShellPreviewLayer::Player) || preview_layer == layer;
         // Window-local trial and timed tones must also reach the ordinary
         // title/transport consumers, not just the CSS and glass painter.
-        self.model.theme_mode = presented_window_mode(active_theme.as_ref(), self.model.theme_mode);
-        self.sync_liquid_surface_tone_with_theme(active_theme.as_ref());
+        self.model.theme_mode = presented_window_mode(active_theme.as_deref(), self.model.theme_mode);
+        self.sync_liquid_surface_tone_with_theme(active_theme.as_deref());
 
-        let mut geom = self.resolve_geometry_with_theme(active_theme.as_ref());
+        let mut geom = self.resolve_geometry_with_theme(active_theme.as_deref());
         let presentation=geom.player_bar.presentation;
         let hide=presentation.auto_hide && self.model.window.has_player_bar;
         let now=std::time::Instant::now();let elapsed=now.duration_since(self.auto_hide_tick).as_millis().min(u32::MAX.into())as u32;self.auto_hide_tick=now;
@@ -617,7 +625,7 @@ impl Render for AppShellView {
                 })));
             }
         }
-        if self.model.auto_hide_revealed!=self.auto_hide.revealed{self.model.auto_hide_revealed=self.auto_hide.revealed;geom=self.resolve_geometry_with_theme(active_theme.as_ref());}
+        if self.model.auto_hide_revealed!=self.auto_hide.revealed{self.model.auto_hide_revealed=self.auto_hide.revealed;geom=self.resolve_geometry_with_theme(active_theme.as_deref());}
         let duration=if self.model.bar_motion_ms==0{0}else if presentation.mode==player_bar::PlayerBarMode::Compact && self.model.window.immersive {
             if self.model.bar_motion_ms==120{100}else{160}
         }else{self.model.bar_motion_ms};
@@ -630,7 +638,7 @@ impl Render for AppShellView {
 
         // Resolve true preset backdrop & content surface from ActiveThemeState when available.
         let scale_surface = |c: gpui::Hsla| {
-            apply_window_transparency_surface_alpha(c, active_theme.as_ref())
+            apply_window_transparency_surface_alpha(c, active_theme.as_deref())
         };
         let theme_backdrop: Background = active_theme
             .as_ref()
@@ -765,7 +773,7 @@ impl Render for AppShellView {
         let ordinary_navigation = navigation_allowed && geom.custom_grid.is_none()
             && self.preview_layer.is_none();
         let full = ordinary_navigation && self.model.bar_motion_ms > 120 && window.is_visible();
-        let vars = active_theme.as_ref().map(|theme| &theme.runtime.css_variables);
+        let vars = active_theme.as_deref().map(|theme| &theme.runtime.css_variables);
         let duration_ms = if full {
             vars.and_then(|v| v.get("--te-motion-panel")).and_then(|s| {
                 let s=s.trim();
@@ -777,7 +785,7 @@ impl Render for AppShellView {
             .map(|s| twilight_ui::parse_css_easing(s)).unwrap_or(twilight_ui::CubicBezier { x1:0.22,y1:1.,x2:0.36,y2:1. });
         let sliding = self.sidebar_motion.slide.step(menu_open, now, duration_ms, curve);
         let fade_labels=ordinary_navigation && self.model.preset_id==BuiltInThemePresetId::TwilightEchoDefault
-            && active_theme.as_ref().is_none_or(|theme|theme.workshop_runtime.is_none());
+            && active_theme.as_deref().is_none_or(|theme|theme.workshop_runtime.is_none());
         let fading=self.sidebar_motion.labels.step(menu_open, now, if full && fade_labels {200.} else {0.},
             twilight_ui::CubicBezier {x1:0.25,y1:0.1,x2:0.25,y2:1.});
         let label_alpha=self.sidebar_motion.labels.position;
@@ -794,7 +802,7 @@ impl Render for AppShellView {
         };
         if (self.model.window.player_inset_left - inset).abs() > 0.01 {
             self.model.window.player_inset_left = inset;
-            geom = self.resolve_geometry_with_theme(active_theme.as_ref());
+            geom = self.resolve_geometry_with_theme(active_theme.as_deref());
         }
         if ordinary_navigation && !geom.frame.breakpoints.below_900_navigation_drawer {
             geom.frame.content_left_padding = self.sidebar_motion.slide.position * geom.side_menu.bounds.width;
@@ -893,7 +901,7 @@ impl Render for AppShellView {
         }
         if show_layer(ShellPreviewLayer::Outer) && let Some(layer)=outer_layer.clone(){root=root.child(twilight_ui::appearance_skin::AppearanceSkin::new(twilight_theme::AppearanceLayerScope::OuterPanel).layer(layer));}
         let decoration=|surface:twilight_theme::WorkshopSurface,w:f32,h:f32|{
-            let theme=active_theme.as_ref()?;
+            let theme=active_theme.as_deref()?;
             if theme.workshop_layers_for(surface).is_empty(){return None;}
             let mut d=if matches!(self.model.active_page_id.as_str(),"workshop-preview-library"|"workshop-preview-settings") {
                 twilight_ui::workshop_decoration::WorkshopDecoration::preview_page(surface,w,h,vw)
@@ -910,26 +918,37 @@ impl Render for AppShellView {
             && self.model.playback.duration_sec.is_finite()
             && self.model.playback.duration_sec > 0.;
         let mut root = root
-            .on_mouse_move(move |ev, w, _cx| {
-                if let Some((start_x, start_w)) =
-                    *hifi_drag_move.lock().unwrap_or_else(|e| e.into_inner())
-                {
-                    let new_w =
-                        clamp_hifi_panel_width(start_w, start_x, ev.position.x.as_f32(), shell_vw);
-                    root_act_move.dispatch(&ShellAction::ResizeHifiPanel(new_w));
-                }
-                if player_bar::move_seek_drag(&seek_move, seek_enabled, ev.position.x.as_f32(), &root_act_move) {
-                    w.refresh();
-                }
-                if *vol_drag_move.lock().unwrap_or_else(|e| e.into_inner()) {
-                    if let Some(b) = *vol_bounds_move.lock().unwrap_or_else(|e| e.into_inner()) {
-                        let v = volume_from_vertical_pointer(
-                            ev.position.y.as_f32() - b.origin.y.as_f32(),
-                        );
-                        root_act_move.dispatch(&ShellAction::SetVolume(v));
+            // The volume and HiFi panels occlude the shell, so its own `on_mouse_move` goes
+            // quiet as soon as a drag is over them. Follow the pointer across the whole window.
+            .child(gpui::canvas(|_, _, _| (), move |_, _, w, _| {
+                w.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, w, _cx| {
+                    if !phase.bubble() {
+                        return;
                     }
-                }
-            })
+                    if let Some((start_x, start_w)) =
+                        *hifi_drag_move.lock().unwrap_or_else(|e| e.into_inner())
+                    {
+                        let new_w =
+                            clamp_hifi_panel_width(start_w, start_x, ev.position.x.as_f32(), shell_vw);
+                        root_act_move.dispatch(&ShellAction::ResizeHifiPanel(new_w));
+                    }
+                    if player_bar::move_seek_drag(&seek_move, seek_enabled, ev.position.x.as_f32(), &root_act_move) {
+                        w.refresh();
+                    }
+                    // A release outside the window may never arrive; do not keep changing the volume.
+                    let volume_dragging = {
+                        let mut held = vol_drag_move.lock().unwrap_or_else(|e| e.into_inner());
+                        *held &= ev.dragging();
+                        *held
+                    };
+                    let track = *vol_bounds_move.lock().unwrap_or_else(|e| e.into_inner());
+                    if volume_dragging && let Some(b) = track {
+                        root_act_move.dispatch(&ShellAction::SetVolume(volume_from_vertical_pointer(
+                            (ev.position.y - b.top()).as_f32(),
+                        )));
+                    }
+                });
+            }).absolute())
             .capture_any_mouse_up(move |ev, w, _cx| {
                 if ev.button == MouseButton::Left {
                     *hifi_drag_up.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1039,7 +1058,7 @@ impl Render for AppShellView {
         // and below the open sidebar. Their centers belong to the window, not its scrollport.
         if self.default_home_ambient_allowed && self.model.preset_id==BuiltInThemePresetId::TwilightEchoDefault
             && self.model.active_page_id=="local-home" && self.model.active_tool.is_none() && !self.model.window.immersive
-            && let Some(theme)=active_theme.as_ref().filter(|t|t.surface_material!=twilight_theme::SurfaceMaterial::Transparent){
+            && let Some(theme)=active_theme.as_deref().filter(|t|t.surface_material!=twilight_theme::SurfaceMaterial::Transparent){
             const RADIAL:&[u8]=br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><radialGradient id="a"><stop stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs><circle cx="50" cy="50" r="50" fill="url(#a)"/></svg>"##;
             let dim=if dark{0.6}else{1.};
             let mut ambient=Vec::new();
@@ -1068,7 +1087,7 @@ impl Render for AppShellView {
         // backgrounds and transparent surfaces remove that fill in appearance.css.
         if self.preview_layer.is_some() && self.model.preset_id == BuiltInThemePresetId::PaperLight
             && inner_layer.as_ref().is_some_and(|layer| layer.skin_enabled)
-            && let Some(theme)=active_theme.as_ref()
+            && let Some(theme)=active_theme.as_deref()
             && theme.surface_material != twilight_theme::SurfaceMaterial::Transparent
             && !theme.resolved_page_background(Some(twilight_theme::AppBackgroundPage::Local)).custom_background {
             content_host=content_host.child(div().absolute().inset_0().bg(theme.tokens.color("surface.app")));
@@ -1103,9 +1122,7 @@ impl Render for AppShellView {
         let custom_pb_opt = geom.custom_grid.as_ref().map(|g| g.player_bar);
         let show_player_bar = !geom.player_bar.presentation.hidden
             && self.model.window.has_player_bar
-            && !(self.model.window.immersive
-                && self.model.window.mv_cinema_active
-                && !self.model.window.mv_cinema_revealed)
+            && !self.model.window.hides_chrome()
             && custom_pb_opt.is_none_or(|pb| pb.is_some());
         let bar_region = show_player_bar.then(|| {
             let mut rect=custom_pb_opt.flatten().unwrap_or(geom.player_bar.bounds);
@@ -1129,7 +1146,7 @@ impl Render for AppShellView {
                         &self.model,
                         &sm,
                         &self.actions,
-                        active_theme.as_ref(),
+                        active_theme.as_deref(),
                         Some(&self.nav_liquid_surface),
                         Some(&sidebar_keys),
                         sidebar_widgets,
@@ -1143,7 +1160,7 @@ impl Render for AppShellView {
                         &self.model,
                         &sm,
                         &self.actions,
-                        active_theme.as_ref(),
+                        active_theme.as_deref(),
                         Some(&self.nav_liquid_surface),
                         Some(&sidebar_keys),
                         sidebar_widgets,
@@ -1170,9 +1187,20 @@ impl Render for AppShellView {
         }
 
         // Fixed 40px custom chrome TitleBar at top edge (or custom Workshop grid slot).
-        let show_titlebar = !(self.model.window.immersive
-            && self.model.window.mv_cinema_active
-            && !self.model.window.mv_cinema_revealed);
+        #[cfg(target_os="linux")]
+        if let Some((page,focus))=&self.wallpaper_page {
+            let picture=remote_page::picture(page,focus,window,cx);
+            root=root.child(remote_page::keyboard(div().id("wallpaper-page").track_focus(focus).absolute()
+                .left(px(geom.content_rect.x)).top(px(geom.content_rect.y)).w(px(geom.content_rect.width)).h(px(geom.content_rect.height))
+                .occlude().child(picture),page));
+        }
+        #[cfg(target_os="macos")]
+        if let Some(page)=&self.wallpaper_page {
+            root=root.child(div().absolute()
+                .left(px(geom.content_rect.x)).top(px(geom.content_rect.y)).w(px(geom.content_rect.width)).h(px(geom.content_rect.height))
+                .child(page.clone()));
+        }
+        let show_titlebar = !self.model.window.hides_chrome();
         if show_titlebar && self.model.active_page_id != "workshop-preview-player" && show_layer(ShellPreviewLayer::Title) {
             if let Some(ref grid) = geom.custom_grid
                 && grid.title_bar.is_non_empty()
@@ -1184,7 +1212,7 @@ impl Render for AppShellView {
                         .top(px(grid.title_bar.y))
                         .w(px(grid.title_bar.width))
                         .h(px(grid.title_bar.height))
-                        .child(render_title_bar_with_theme(&self.model, &self.actions, active_theme.as_ref())),
+                        .child(render_title_bar_with_theme(&self.model, &self.actions, active_theme.as_deref())),
                 );
             } else {
                 root = root.child(
@@ -1194,7 +1222,7 @@ impl Render for AppShellView {
                         .left_0()
                         .right_0()
                         .h(px(TITLEBAR_HEIGHT_PX))
-                        .child(title_bar::shell_caption(self, active_theme.as_ref(), window, cx)),
+                        .child(title_bar::shell_caption(self, active_theme.as_deref(), window, cx)),
                 );
             }
         }
@@ -1226,7 +1254,7 @@ impl Render for AppShellView {
                         &self.actions,
                         self.queue_rows.clone(),
                         self.queue_scroll.clone(),
-                        active_theme.as_ref(),
+                        active_theme.as_deref(),
                         (!self.drawer_modal_open).then(||Box::new(dismissal()) as Box<dyn Fn(&gpui::MouseDownEvent,&mut Window,&mut gpui::App)>),
                     )).into_any_element()
         });
@@ -1251,7 +1279,7 @@ impl Render for AppShellView {
                         Some(self.liquid_surface.clone()),
                         &self.actions,
                         &self.interaction,
-                        active_theme.as_ref().map(ActiveThemeState::playback_theme),
+                        active_theme.as_deref().map(ActiveThemeState::playback_theme),
                     ))
                     .css_scope("div", &["player-bar-shell"])
                     .css_attribute(shell_css::PLAYER, "")
@@ -1262,7 +1290,7 @@ impl Render for AppShellView {
                     })
                     .css_attribute("data-te-playbar-hidden", if progress > 0.99 {"true"} else {"false"})
                     .css_attribute("data-te-playbar-visibility", "auto")
-                    .playback_document(active_theme.as_ref()),
+                    .playback_document(active_theme.as_deref()),
             );
         }
 
@@ -1311,7 +1339,7 @@ impl Render for AppShellView {
         }
 
         if self.preview_layer.is_none() && self.model.active_tool==Some(TitleBarTool::Appearance)
-            && active_theme.as_ref().and_then(|t|t.workshop_runtime.as_ref()).is_some_and(|r|r.is_preview) {
+            && active_theme.as_deref().and_then(|t|t.workshop_runtime.as_ref()).is_some_and(|r|r.is_preview) {
             let actions=self.actions.clone();
             let trial_label = match self.model.locale {
                 twilight_core::AppLocale::EnUs => "Exit Theme Trial · Esc",
@@ -1325,7 +1353,7 @@ impl Render for AppShellView {
                 .child(gpui::canvas(|bounds,_,_|bounds,|bounds,_,_,cx|twilight_ui::audit::record("workshop-trial-recovery".into(),vec![bounds],cx)).absolute().inset_0()));
         }
         let scope = twilight_ui::native_style_scope::scope(root,twilight_theme::native_style::Element::new("div",&["app-shell"]));
-        if let Some(context)=active_theme.as_ref().and_then(twilight_ui::native_style_scope::StyleContext::from_theme) {
+        if let Some(context)=active_theme.as_deref().and_then(twilight_ui::native_style_scope::StyleContext::from_theme) {
             scope.document(context)
         } else {scope}
     }

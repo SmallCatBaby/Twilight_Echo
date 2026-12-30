@@ -2,7 +2,7 @@
 use super::*;
 use gpui::{AnyElement, Context, Div, FontWeight, Hsla, ObjectFit, Window, div, px, rgb, rgba};
 use std::time::Instant;
-use twilight_core::{NowPlayingBackground, NowPlayingFluidSettings};
+use twilight_core::{NowPlayingBackground, NowPlayingFluidSettings, NowPlayingLayout};
 use twilight_gpu_fx::{
     FluidCoverTransition, FluidPhaseIntegrator, FluidPhaseStepInput, MasteredFluidCover,
     create_fallback_fluid_cover,
@@ -64,6 +64,11 @@ struct Key {
     fallback: u32,
 }
 pub struct PlayingStage {
+    /// Which of the two playing pages is shown.
+    pub layout: NowPlayingLayout,
+    pub volume: f64,
+    pub muted: bool,
+    pub drift_loader: Option<apple::DriftLoader>,
     pub lyrics: LyricReadState,
     pub is_ttml: bool,
     pub lyric_editor_resume: Option<(LyricsStyleTarget, String)>,
@@ -96,6 +101,10 @@ impl Default for PlayingStage {
     fn default() -> Self {
         let cover = Arc::new(create_fallback_fluid_cover("#1a73e8", MaterialTone::Dark));
         Self {
+            layout: Default::default(),
+            volume: 1.,
+            muted: false,
+            drift_loader: None,
             lyrics: Default::default(),
             is_ttml: false,
             lyric_editor_resume: None,
@@ -171,8 +180,24 @@ pub struct StageGeometry {
     /// Side by side: the relative x shift that centres the cover column in the free
     /// space between the page's left edge and `lyrics_left`. Zero otherwise.
     pub cover_shift: f32,
+    /// Space added below the cover column so the song details stay above the player bar.
+    pub cover_lift: f32,
 }
+/// Room kept under the cover for the title, artist and album.
+const COVER_META: f32 = 180.;
 impl StageGeometry {
+    /// Keeps the cover column above a player bar of this height; the lyrics avoid it on their own.
+    pub fn clear_player_bar(mut self, h: f32, bar: f32) -> Self {
+        if self.stacked && !self.single {
+            return self;
+        }
+        self.cover = self.cover.min((h - self.top - bar.max(self.bottom) - COVER_META).max(120.));
+        let column = self.cover + COVER_META;
+        let ends_at = (self.top + h - self.bottom + column) * 0.5;
+        // The column is centred, so padding below lifts it by half as much.
+        self.cover_lift = (2. * (ends_at - (h - bar))).max(0.);
+        self
+    }
     pub fn resolve(w: f32, h: f32, single: bool, a: &LyricsAppearanceSettings) -> Self {
         let stacked = w <= 1120.;
         let (top, bottom, pad_x) = if w <= 760. {
@@ -202,7 +227,7 @@ impl StageGeometry {
         } else {
             (cover_col * scale)
                 .min(cover_col)
-                .min((h - top - bottom - 180.).max(120.))
+                .min((h - top - bottom - COVER_META).max(120.))
         };
         // The row is [cover column | gap | lyrics column]. The lyrics stay where that row
         // puts them; the cover column is then moved so that it sits exactly in the middle of
@@ -231,6 +256,7 @@ impl StageGeometry {
             max_width: max_w,
             lyrics_left,
             cover_shift,
+            cover_lift: 0.,
         }
     }
 }
@@ -737,6 +763,7 @@ impl PlayingMusicView {
             .min_w_0()
             .flex_shrink_0()
             .when(g.cover_shift != 0., |d| d.relative().left(px(g.cover_shift)))
+            .pb(px(g.cover_lift))
             .flex()
             .items_center()
             .when(!side, |d| d.flex_col())
@@ -772,15 +799,15 @@ impl PlayingMusicView {
                         } else {
                             let m = &self.model.movie;
                             if !m.active_track {
-                                96.
+                                132.
                             } else if !m.available {
-                                212.
+                                248.
                             } else if !m.enabled {
-                                252.
+                                288.
                             } else if m.offset != 0. {
-                                396.
+                                432.
                             } else {
-                                360.
+                                396.
                             }
                         }),
                 )
@@ -834,6 +861,11 @@ impl PlayingMusicView {
                 "pm-edit-appearance",
                 twilight_ui::l(locale, "定制此区域外观", "Customize Area Appearance").into(),
                 Some(PlayingMusicAction::OpenPlayerAppearance),
+            ));
+            items.push((
+                "pm-apple-page",
+                twilight_ui::l(locale, "切换到 Apple Music 风格", "Switch to Apple Music Style").into(),
+                Some(PlayingMusicAction::SetLayout(NowPlayingLayout::AppleMusic)),
             ));
             let m = &self.model.movie;
             if m.active_track {
@@ -948,6 +980,7 @@ impl PlayingMusicView {
             let glyph = match id {
                 "pm-edit-lyrics" => '\u{e6ee}',
                 "pm-edit-appearance" => '\u{e6c8}',
+                "pm-apple-page" => '\u{e660}',
                 "pm-mv-cinema" if self.model.mv_mode == twilight_gpu_fx::MvDisplayMode::Cinema => {
                     '\u{e1ce}'
                 }

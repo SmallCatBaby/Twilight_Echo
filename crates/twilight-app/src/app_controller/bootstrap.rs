@@ -14,8 +14,28 @@ impl TwilightDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let tour = tour_out_dir.as_ref().map(|_| {
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("twilight-gpui-tour-{pid}-{}", now_epoch_ms()));
+            let covers = TourCoverAssets::generate_in(&dir.join("covers")).unwrap_or_default();
+            (covers, TourTempGuard(Some(dir)))
+        });
+        let app = Self::build_session(tour, window, cx);
+        if let Some(out_dir) = tour_out_dir {
+            let scenes = if extra_tour { EXTRA_TOUR_SCENES } else { TOUR_SCENES };
+            app.spawn_screenshot_tour(out_dir, scenes, window, cx);
+        }
+        app
+    }
+
+    pub(super) fn build_session(
+        tour: Option<(TourCoverAssets, TourTempGuard)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let is_tour_mode = tour.is_some();
         ActiveThemeState::init_global(cx);
-        if tour_out_dir.is_some() {
+        if is_tour_mode {
             ActiveThemeState::update_global(cx, |theme| {
                 theme.set_preset(BuiltInThemePresetId::TwilightEchoDefault);
                 theme.set_mode(ThemeMode::Dark, true);
@@ -27,16 +47,8 @@ impl TwilightDesktopApp {
             _ => BuiltInThemePresetId::TwilightEchoDefault,
         };
 
-        let is_tour_mode = tour_out_dir.is_some();
-        let pid = std::process::id();
-        let temp_tour_dir = is_tour_mode.then(|| {
-            std::env::temp_dir().join(format!("twilight-gpui-tour-{pid}-{}", now_epoch_ms()))
-        });
-
-        let tour_covers = temp_tour_dir
-            .as_ref()
-            .map(|dir| TourCoverAssets::generate_in(&dir.join("covers")).unwrap_or_default())
-            .unwrap_or_default();
+        let (tour_covers, tour_guard) =
+            tour.unwrap_or_else(|| (TourCoverAssets::default(), TourTempGuard(None)));
         let mut bundle = if is_tour_mode {
             build_seeded_state_bundle(&tour_covers)
         } else {
@@ -107,6 +119,7 @@ impl TwilightDesktopApp {
         }
         let mut app = Self {
             focus_handle: cx.focus_handle(),
+            keyboard_focus: false,
             shell,
             local_pages: views.local_pages,
             artist_profile: views.artist_profile,
@@ -204,7 +217,7 @@ impl TwilightDesktopApp {
             active_track_index: initial_track_index,
             seed_bundle: bundle,
             tour_covers,
-            _tour_temp_guard: TourTempGuard(temp_tour_dir),
+            _tour_temp_guard: tour_guard,
             is_tour_mode,
             search_library_target: None,
             history_back: Vec::new(),
@@ -228,6 +241,7 @@ impl TwilightDesktopApp {
             projected_entry: None,
             projected_snapshot: None,
             projected_has_duration: false,
+            playback_stale: false,
             projected_settings: None,
             projected_artwork_revision: None,
             last_loudness_progress: None,
@@ -258,14 +272,7 @@ impl TwilightDesktopApp {
             app.report_error(err, cx);
         }
         app.spawn_background_ticker(window, cx);
-        if let Some(out_dir) = tour_out_dir {
-            let scenes = if extra_tour {
-                EXTRA_TOUR_SCENES
-            } else {
-                TOUR_SCENES
-            };
-            app.spawn_screenshot_tour(out_dir, scenes, window, cx);
-        } else {
+        if !is_tour_mode {
             window.focus(&app.focus_handle, cx);
             app.focus_welcome(window, cx);
         }
@@ -371,6 +378,9 @@ impl PageViews {
                 if let Some(rt) = runtime {
                     let covers = crate::library_projection::CoverResolver::new(rt);
                     view.online_artwork = Some(Arc::new(move |row, size| {
+                        if size != twilight_core::ArtworkSize::Row {
+                            return covers.picture(row, size);
+                        }
                         let origin = covers.provider_reference(
                             row,
                             &[
@@ -401,6 +411,7 @@ impl PageViews {
                     }),
                 );
                 page.stage.loader = Some(Arc::new(crate::cover_accent::fluid_cover));
+                page.stage.drift_loader = Some(Arc::new(crate::cover_accent::drift_cover));
                 page.stage.material_loader = Some(Arc::new(crate::playing_material::render));
                 page
             })
@@ -698,6 +709,7 @@ impl PageViews {
     }
 }
 
+#[cfg(windows)]
 fn resolve_production_dirs() -> (PathBuf, PathBuf) {
     let local_app = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -706,15 +718,18 @@ fn resolve_production_dirs() -> (PathBuf, PathBuf) {
     (local_app.join("data"), local_app.join("cache"))
 }
 
-pub(crate) fn resolve_production_paths() -> AppCorePaths {
+pub(crate) fn resolve_production_paths() -> anyhow::Result<AppCorePaths> {
     if let Some(root) = std::env::var_os("TWILIGHT_GPUI_PROFILE") {
         let paths = AppCorePaths::isolated(PathBuf::from(root));
-        return if let Some(legacy) = std::env::var_os("TWILIGHT_GPUI_TEST_LEGACY_PROFILE") {
+        return Ok(if let Some(legacy) = std::env::var_os("TWILIGHT_GPUI_TEST_LEGACY_PROFILE") {
             paths.with_legacy_userdata_dir(PathBuf::from(legacy))
         } else {
             paths
-        };
+        });
     }
+    #[cfg(windows)]
     let (data, cache) = resolve_production_dirs();
-    AppCorePaths::from_dirs(data, cache)
+    #[cfg(unix)]
+    let (data, cache) = crate::unix_profile::directories()?;
+    Ok(AppCorePaths::from_dirs(data, cache))
 }

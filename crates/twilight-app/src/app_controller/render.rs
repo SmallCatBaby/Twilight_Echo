@@ -356,6 +356,7 @@ impl Render for TwilightDesktopApp {
                     cx.stop_propagation();
                 }),
             )
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.keyboard_focus = false))
             .capture_key_down(cx.listener(Self::handle_window_shortcut))
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(
@@ -476,6 +477,10 @@ pub fn main_window_options(cx: &mut App) -> WindowOptions {
             traffic_light_position: None,
         }),
         app_owns_titlebar_drag: true,
+        #[cfg(target_os = "linux")]
+        app_id: Some("twilight-echo".into()),
+        #[cfg(target_os = "linux")]
+        window_decorations: Some(gpui::WindowDecorations::Client),
         is_resizable: true,
         is_minimizable: true,
         window_background,

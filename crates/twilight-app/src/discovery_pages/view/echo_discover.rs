@@ -463,15 +463,16 @@ impl Pages {
         };
         let key = format!("disc-card-{}", id(v));
         let (state, hv) = hover("sd-hv-spot", mo, w, cx);
-        let url = display_cover(self, v);
+        let url = cover_for(self, v, s, w);
         let hue = url.as_deref().and_then(|u| cover_info(u, w, cx).ok()).and_then(|i| i.hues.first().copied()).unwrap_or(e.hues[0]);
         let plate = at(hue, if k.dark { 0.66 } else { 0.62 } + if sunny(hue) { 0.1 } else { 0. }, 0.13);
         let face = |v: &Value, url: Option<String>| -> AnyElement {
             match url {
-                Some(u) => img(twilight_ui::resolve_image_source(&u)).absolute().inset_0().size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                Some(u) => img(twilight_ui::resolve_image_source(&u)).absolute().inset_0().size_full().rounded(px(radius)).object_fit(ObjectFit::Cover).into_any_element(),
                 None => div()
                     .absolute()
                     .inset_0()
+                    .rounded(px(radius))
                     .bg(tn.b)
                     .flex()
                     .items_center()
@@ -484,7 +485,7 @@ impl Pages {
         // The block sweeps in from the left, covers the frame, then pulls away to the right.
         let wipe_in = b.out(0.06, 0.5);
         let wipe_out = b.out(0.5, 0.65);
-        let block = div().absolute().top_0().bottom_0().left(px(s * wipe_out)).w(px((s * (wipe_in - wipe_out)).max(0.))).bg(tn.accent);
+        let block = div().absolute().top_0().bottom_0().left(px(s * wipe_out)).w(px((s * (wipe_in - wipe_out)).max(0.))).rounded(px(radius)).bg(tn.accent);
         let knob = div()
             .absolute()
             .left(px(s / 2. - 30.))
@@ -514,14 +515,14 @@ impl Pages {
             .on_click(cx.listener(move |st, _, _, cx| st.show_detail(card.clone(), None, cx)));
         if wipe_in >= 0.995 {
             if let Some(p) = prev {
-                sleeve = sleeve.child(face(p, display_cover(self, p)));
+                sleeve = sleeve.child(face(p, cover_for(self, p, s, w)));
             }
             let (alpha, dx) = if prev.is_some() { (sk, 28. * (1. - sk)) } else { (1., 0.) };
             sleeve = sleeve.child(posed(div().absolute().inset_0().opacity(alpha).child(face(v, url)), 1., dx, 0.));
         }
         sleeve = sleeve
             .child(block)
-            .child(div().absolute().inset_0().bg(hex(0x000000).opacity(0.18 * hv + 0.22 * busy)))
+            .child(div().absolute().inset_0().rounded(px(radius)).bg(hex(0x000000).opacity(0.18 * hv + 0.22 * busy)))
             .child(posed(knob.opacity(hv), 0.7 + 0.3 * hv, 0., 0.));
         let lift = 8. * hv;
         let el = div()

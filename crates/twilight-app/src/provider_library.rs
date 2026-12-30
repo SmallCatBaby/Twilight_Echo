@@ -121,9 +121,24 @@ impl Detail {
     fn row(&self, i: usize) -> Option<&Value> {
         self.parts.track(i).or_else(||self.pages.get(&(i / 200 * 200)).and_then(|p|p.get(i % 200)))
     }
-    fn refresh_list_len(&mut self,old:usize,new:usize){
-      if old==0&&new>0{self.list.reset_with_uniform_height(new+1,px(if self.card["id"]=="recent"{68.}else{64.}));}
-      else if old!=new{self.list.splice(old.min(new)+1..old+1,new.saturating_sub(old));}
+    fn inherit_artist_scroll(&self, scroll: &gpui::ScrollHandle) {
+        let offset = -scroll.offset().y;
+        if offset > px(0.) {
+            self.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: offset });
+        }
+    }
+    fn refresh_list_len(&mut self, old: usize, new: usize) {
+        if old == 0 && new > 0 {
+            // The header is already scrollable while we wait for the first rows.
+            let at = self.list.logical_scroll_top();
+            let height = if self.card["id"] == "recent" { 68. } else { 64. };
+            self.list.reset_with_uniform_height(new + 1, px(height));
+            if at != gpui::ListOffset::default() {
+                self.list.scroll_to(at);
+            }
+        } else if old != new {
+            self.list.splice(old.min(new) + 1..old + 1, new.saturating_sub(old));
+        }
     }
     fn receive(&mut self, w: ProviderBrowseWindow, header: bool) {
         if header {
@@ -150,6 +165,38 @@ impl Detail {
         self.pages.insert(w.offset, w.items);
     }
 }
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+
+    #[test]
+    fn first_rows_keep_header_scroll_but_new_details_start_at_top() {
+        let mut d = Detail::new(json!({"id": "artist"}));
+        let at = gpui::ListOffset { item_ix: 0, offset_in_item: px(87.) };
+        d.list.scroll_to(at);
+        d.refresh_list_len(0, 200);
+        assert_eq!(d.list.logical_scroll_top(), at);
+        assert_eq!(d.list.item_count(), 201);
+
+        let mut other = Detail::new(json!({"id": "album"}));
+        other.refresh_list_len(0, 10);
+        assert_eq!(other.list.logical_scroll_top(), gpui::ListOffset::default());
+    }
+
+    #[test]
+    fn artist_scroll_transfers_then_yields_to_new_input() {
+        let frame = gpui::ScrollHandle::new();
+        frame.set_offset(gpui::point(px(0.), px(-45.)));
+        let mut d = Detail::new(json!({"id": "artist"}));
+        d.inherit_artist_scroll(&frame);
+        assert_eq!(d.list.logical_scroll_top().offset_in_item, px(45.));
+        let latest = gpui::ListOffset { item_ix: 0, offset_in_item: px(65.) };
+        d.list.scroll_to(latest);
+        d.refresh_list_len(0, 10);
+        assert_eq!(d.list.logical_scroll_top(), latest);
+    }
+}
+
 pub struct Library {
     search_editor_only: bool,
     search_editor_motion:twilight_ui::dialog_motion::DialogTransition,
@@ -165,6 +212,8 @@ pub struct Library {
     signal: Arc<dyn Fn(Signal) + Send + Sync>,
     home: Option<Arc<ProviderLibrary>>,
     pending_catalog: Option<Arc<ProviderLibrary>>,
+    /// The last library of each source, shown while a fresh one is read.
+    kept: BTreeMap<String, Arc<ProviderLibrary>>,
     shelf_dirty: bool,
     main_recent: bool,
     recent_revision: Option<[i64;2]>,
@@ -216,6 +265,7 @@ impl Library {
             signal,
             home: None,
             pending_catalog:None,
+            kept: Default::default(),
             shelf_dirty: false,
             main_recent: false,
             recent_revision: None,
@@ -373,10 +423,34 @@ impl Library {
         invalidate(&mut self.nav);
         invalidate(&mut self.query_cancel);
         invalidate(&mut self.play_cancel);
-        self.home = None;
+        self.keep_home();
         self.pending_catalog=None;
         self.detail = None;
         self.menu = Menu::None;
+    }
+    fn keep_home(&mut self) {
+        if let Some(home) = self.home.take()
+            && home.logged_in && home.error.is_none()
+            && let Some(p) = &home.active
+        {
+            self.kept.insert(p.id.clone(), home);
+        }
+    }
+    /// Puts the last library on screen at once if the source and account are still the same.
+    fn show_kept(&self, rt: &Arc<TwilightRuntime>, id: Option<&str>, cx: &mut Context<Self>) {
+        let id = id.map_or_else(|| rt.app().settings().snapshot().streaming_active_provider, str::to_owned);
+        let Some(kept) = self.kept.get(&id).cloned() else { return };
+        let (rt, lib, f) = (rt.clone(), kept.clone(), self.nav.clone());
+        let check = gpui_tokio::Tokio::spawn(cx, async move { rt.library_is_current(&lib).await });
+        cx.spawn(async move |this, cx| {
+            if !matches!(check.await, Ok(true)) { return }
+            let _ = this.update(cx, |s, cx| {
+                if !f.load(Ordering::Acquire) && s.busy && s.home.is_none() {
+                    s.home = Some(kept);
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
     fn load(&mut self, id: Option<String>, force: bool, cx: &mut Context<Self>) {
         self.shelf_dirty = false;
@@ -390,7 +464,7 @@ impl Library {
         invalidate(&mut self.nav);
         invalidate(&mut self.query_cancel);
         invalidate(&mut self.play_cancel);
-        self.home = None;
+        self.keep_home();
         self.pending_catalog=None;
         self.detail = None;
         self.error.clear();
@@ -398,6 +472,7 @@ impl Library {
         self.busy = true;
         self.category = Category::All;
         self.visible = 48;
+        if !force { self.show_kept(&rt, id.as_deref(), cx); }
         let f = self.nav.clone();
         let cancel = f.clone();
         let (send,recv)=tokio::sync::oneshot::channel();
@@ -416,6 +491,11 @@ impl Library {
                 s.busy = false;
                 s.pending_catalog=None;
                 match res {
+                    // A failed refresh does not take away the library already on screen.
+                    Ok(Ok(lib)) if s.home.is_some() && lib.error.is_some() => {
+                        s.notice(lib.error.unwrap_or_default(), true, cx);
+                    }
+                    Ok(Err(e)) if s.home.is_some() => s.notice(e.to_string(), true, cx),
                     Ok(Ok(lib)) => {
                         s.error = lib.error.clone().unwrap_or_default();
                         s.home = Some(Arc::new(lib));

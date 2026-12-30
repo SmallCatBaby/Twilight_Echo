@@ -5,6 +5,9 @@ use gpui::{App, Div, ScrollEvent};
 use std::time::{Duration, Instant};
 
 const GAP: f64 = 10.0;
+const PAINT_MARGIN: f64 = 40.;
+const MEASURE_MARGIN: f64 = 160.;
+const BROWSE_BATCH: usize = 12;
 const HEADER: f32 = 56.;
 const BROWSE_RESET: Duration = Duration::from_secs(5);
 
@@ -27,7 +30,9 @@ pub(super) struct Viewport {
     pub width: Option<f64>,
     pub height: Option<f64>,
     pub bar_height: f64,
-    revision: u64,
+    /// The bar has no backing of its own, so lyrics must not run behind it.
+    pub bar_see_through: bool,
+    pub(super) revision: u64,
     last_key: Option<FrameKey>,
     moving: bool,
     pub offset: f64,
@@ -39,20 +44,27 @@ pub(super) struct Viewport {
     last_frame: Option<Instant>,
     position: Option<f64>,
     stylesheet: Option<Arc<twilight_theme::native_style::NativeStylesheet>>,
-    theme_values: Option<String>,
+    theme_values: Option<Box<twilight_theme::ResolvedThemeRuntime>>,
     mask: twilight_gpu_fx::lyric_viewport_mask::LyricViewportMaskCache,
 }
 impl Viewport {
     pub fn refresh_style(&mut self, cx: &App) {
         let theme = twilight_ui::ActiveThemeState::try_global(cx).map(|t| t.playback_theme());
         let sheet = theme.and_then(|v| v.workshop_runtime.as_ref()).map(|v| v.native_stylesheet.clone());
-        let values = theme.map(|v| format!("{:?}:{:?}", v.runtime.data_attributes, v.runtime.css_variables));
+        let values = theme.map(|v| &v.runtime);
+        // Preserve declaration order without serializing the theme on every lyric frame.
+        let same_values = match (self.theme_values.as_deref(), values) {
+            (Some(a), Some(b)) => a.data_attributes.iter().eq(b.data_attributes.iter())
+                && a.css_variables.iter().eq(b.css_variables.iter()),
+            (None, None) => true,
+            _ => false,
+        };
         let same_sheet = match (&self.stylesheet, &sheet) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false,
         };
-        if !same_sheet || self.theme_values != values {
+        if !same_sheet || !same_values {
             self.stylesheet = sheet;
-            self.theme_values = values;
+            self.theme_values = values.map(|runtime| Box::new(runtime.clone()));
             self.invalidate();
         }
     }
@@ -60,6 +72,10 @@ impl Viewport {
         self.revision = self.revision.wrapping_add(1);
         self.measured.clear();
         self.snap = true;
+    }
+    /// How much of the lyric box, which ends `bottom` above the window edge, such a bar covers.
+    fn covered(&self, bottom: f32) -> f32 {
+        if self.bar_see_through { (self.bar_height as f32 - bottom).max(0.) } else { 0. }
     }
     pub fn browsing(&self) -> bool {
         self.browse_until.is_some()
@@ -101,17 +117,56 @@ impl Viewport {
         }
         h.round() + GAP
     }
-    fn size(&mut self, w: f64, h: f64) -> bool {
+    fn near_viewport(&self, top: f64, row_height: f64, margin: f64) -> bool {
+        top + row_height >= -margin && top <= self.height.unwrap_or_default() + margin
+    }
+
+    fn needs_measurement(&self, i: usize, hot: bool, layout_hot: bool, next: usize) -> bool {
+        let heights = self.measured.get(i).copied().unwrap_or_default();
+        // Measure the active row's resting style and the next row's active
+        // style before the handoff, not every visible row's future highlight.
+        heights[usize::from(hot)].is_none()
+            && (hot == layout_hot
+                || ((!hot || i == next) && heights[usize::from(layout_hot)].is_some()))
+    }
+
+    // A wheel delta is relative to the playback anchor. Only the heights between
+    // it and the destination affect the scroll distance. Bound work for large jumps.
+    fn measure_on_path(&self, top: f64, height: f64, remaining: &mut usize) -> bool {
+        if *remaining == 0 || !self.browsing() {
+            return false;
+        }
+        let bottom = self.height.unwrap_or_default();
+        let between = if self.offset > 0. {
+            top < 0. && top + height >= -self.offset
+        } else {
+            top > bottom && top <= bottom - self.offset
+        };
+        if between {
+            *remaining -= 1;
+        }
+        between
+    }
+
+    fn resize(&mut self, w: f64, h: f64, max_width: f64) -> bool {
         if self.width == Some(w) && self.height == Some(h) {
             return false;
         }
-        if self.width != Some(w) {
+        // Workshop rules can replace max-width and change wrapping at media
+        // breakpoints. Only the built-in list has a known width cap.
+        if self.width != Some(w) && (self.stylesheet.is_some()
+            || self.width.is_none_or(|old| old.min(max_width) != w.min(max_width)))
+        {
             self.invalidate();
         }
         self.width = Some(w);
         self.height = Some(h);
         self.snap = true;
         true
+    }
+    #[cfg(test)]
+    fn size(&mut self, w: f64, h: f64) -> bool {
+        self.resize(w, h, f64::INFINITY)
     }
     fn measure(&mut self, index: usize, hot: bool, height: f64) -> bool {
         if self.measured.len() <= index {
@@ -154,17 +209,24 @@ fn style_text(mut el: Div, style: &LyricsTextStyle, scale: f64, default: Hsla) -
         LyricsAlign::Right => el.text_right(),
         LyricsAlign::Center => el.text_center(),
     };
-    match style.font_family {
-        LyricsFontFamily::Custom if !style.custom_font_family.is_empty() => {
-            el.font_family(style.custom_font_family.clone())
-        }
-        LyricsFontFamily::Inter => el.font_family("Inter"),
-        LyricsFontFamily::System => el.font_family("Segoe UI"),
-        LyricsFontFamily::Lxgw => el.font_family("LXGW WenKai"),
-        LyricsFontFamily::Sarasa => el.font_family("Sarasa Gothic SC"),
-        LyricsFontFamily::Comic => el.font_family("Comic Sans MS"),
-        _ => el,
+    match chosen_font(style) {
+        Some(family) => el.font_family(family),
+        None => el,
     }
+}
+/// The face picked for a lyric layer, or none when it follows the interface.
+pub(super) fn chosen_font(style: &LyricsTextStyle) -> Option<gpui::SharedString> {
+    Some(match style.font_family {
+        LyricsFontFamily::Custom if !style.custom_font_family.is_empty() => {
+            style.custom_font_family.clone().into()
+        }
+        LyricsFontFamily::Inter => "Inter".into(),
+        LyricsFontFamily::System => "Segoe UI".into(),
+        LyricsFontFamily::Lxgw => "LXGW WenKai".into(),
+        LyricsFontFamily::Sarasa => "Sarasa Gothic SC".into(),
+        LyricsFontFamily::Comic => "Comic Sans MS".into(),
+        _ => return None,
+    })
 }
 
 /// A row's size as its spring moves it. Text is rasterized at `rest`, one of a few settled
@@ -321,6 +383,7 @@ pub(super) fn singing_label(
         height: (em * style.line_height) as f32,
         tracking: (em * (style.letter_spacing + 0.012)) as f32,
         scale: 1.,
+        feel: Default::default(),
     });
     decorate(id, |_| tracked(text, style), style, 1., Hsla::white(), letters, true)
 }
@@ -391,6 +454,7 @@ fn primary(
                     0.
                 })) as f32,
         scale: scale.now as f32,
+        feel: Default::default(),
     });
     lyric_css::text(decorate(id, copy, style, scale.rest, ink, line, active), node, audit).into_any_element()
 }
@@ -776,6 +840,11 @@ impl PlayingMusicView {
             }));
             v.snap = true;
         }
+        // The row button changes horizontal padding at this breakpoint even
+        // when the containing column stays wider than the capped list.
+        if (self.model.viewport_width_px <= 760.) != (w <= 760.) {
+            v.invalidate();
+        }
         self.model.viewport_width_px = w;
         self.model.viewport_height_px = h;
         let dt = v
@@ -799,6 +868,11 @@ impl PlayingMusicView {
         // Artwork can animate at display rate even when the transport has sent no
         // new sample. Retain layout targets instead of walking and remeasuring the song.
         if v.snap || v.last_key != Some(key) {
+            // Correct estimates immediately after a snapped seek/resize. Do not
+            // animate a wrapped line through its neighbours or interrupt a scroll.
+            let settled_reflow = !v.moving && !key.browsing && v.last_key.is_some_and(|prior| {
+                prior.revision != key.revision && FrameKey { revision: key.revision, ..prior } == key
+            });
             let clock_only = !v.snap
                 && !jumped
                 && v.last_key.is_some_and(|prior| FrameKey { time: key.time, ..prior } == key);
@@ -810,7 +884,7 @@ impl PlayingMusicView {
                 // in the renderer. Resize/motion policy only snap geometry;
                 // lyrics_changed already resets the playhead for new content.
                 false,
-                std::mem::take(&mut v.snap) || jumped || !self.stage.full_motion,
+                std::mem::take(&mut v.snap) || settled_reflow || jumped || !self.stage.full_motion,
                 v,
                 clock_only,
             );
@@ -867,6 +941,7 @@ impl PlayingMusicView {
             })
             .when(g.stacked, |d| d.w_full());
         let head = css::surface(div().h(px(HEADER)).flex_none(), "div", &["lyrics-head"]);
+        let covered = px(self.viewport.covered(g.bottom));
         if let Some(message) = pending.filter(|_| m.lines.is_empty()) {
             // This status is the first child of the (non-flex) scroll viewport.
             // Its own 120px block centers the message; it does not fill the column.
@@ -887,7 +962,7 @@ impl PlayingMusicView {
                             .text_size(px(14.))
                             .text_color(rgba(0xffffff55))
                             .child(message),
-                    ), self.viewport.mask.clone()),
+                    ), self.viewport.mask.clone(), covered),
             ), lyric_css::column(&m.appearance, true)).into_any_element();
         }
         let weak = cx.weak_entity();
@@ -902,9 +977,10 @@ impl PlayingMusicView {
                 gpui::canvas(
                     move |b, _, cx| {
                         let _ = weak.update(cx, |view, cx| {
-                            if view.viewport.size(
+                            if view.viewport.resize(
                                 f64::from(f32::from(b.size.width)),
                                 f64::from(f32::from(b.size.height)),
+                                view.model.appearance.lyrics_max_width,
                             ) {
                                 cx.notify();
                             }
@@ -935,9 +1011,10 @@ impl PlayingMusicView {
                 }
             }));
         let Some(layout) = &self.controller.last_layout else {
-            return lyric_css::surface(column.child(head).child(super::lyric_mask::wrap(css::surface(scroll, "div", &["lyrics-scroll"]), self.viewport.mask.clone())), lyric_css::column(&m.appearance, false)).into_any_element();
+            return lyric_css::surface(column.child(head).child(super::lyric_mask::wrap(css::surface(scroll, "div", &["lyrics-scroll"]), self.viewport.mask.clone(), covered)), lyric_css::column(&m.appearance, false)).into_any_element();
         };
-        let h = self.viewport.height.unwrap_or_default();
+        let mut remaining = BROWSE_BATCH;
+        let next = self.controller.playhead.scroll_to_index.saturating_add(1);
         // CSS max-width belongs to the actual list box, including during measurement.
         let mut list = div().absolute().inset_0().w_full().max_w(px(m.appearance.lyrics_max_width as f32)).mx_auto();
         let border = 1. / window.scale_factor();
@@ -952,13 +1029,24 @@ impl PlayingMusicView {
             let line = &m.lines[i];
             let top = self.controller.springs_pos_y[i].current_position();
             let current_hot = self.controller.playhead.hot.contains(&i);
+            let height = self.viewport.line_height(i, line, m, current_hot) - GAP;
+            let visible = target.opacity > 0. && self.viewport.near_viewport(top, height, PAINT_MARGIN);
+            let nearby = self.viewport.near_viewport(top, height, MEASURE_MARGIN)
+                || self.viewport.near_viewport(target.top, height, MEASURE_MARGIN);
+            if !nearby && self.controller.browse_layout.is_none() {
+                continue;
+            }
+            let layout_hot = self.controller.browse_layout.as_ref()
+                .map_or(current_hot, |browse| browse.playhead.hot.contains(&i));
             for hot in [!current_hot, current_hot] {
-            let row_height = self.viewport.line_height(i, line, m, hot) - GAP;
-            let visible = top + row_height >= -40. && top <= h + 40. && target.opacity > 0.;
             let measurement = hot != current_hot || !visible;
-            if measurement && self.viewport.measured.get(i).is_some_and(|v| v[usize::from(hot)].is_some()) { continue; }
-            // An offscreen line measures both of its states in one frame, so the two
-            // measurement rows need distinct ids. The visible row keeps a stable id.
+            if measurement && !self.viewport.needs_measurement(i, hot, layout_hot, next) {
+                continue;
+            }
+            if !nearby && (hot != layout_hot || !self.viewport.measure_on_path(target.top, height, &mut remaining)) {
+                continue;
+            }
+            // Keep the visible row's identity independent of the measurement passes.
             let row_key = if measurement { 1 + usize::from(hot) } else { 0 };
             let scale = if self.stage.full_motion {
                 RowScale {
@@ -1078,7 +1166,7 @@ impl PlayingMusicView {
                         let _ = weak.update(cx, |view, cx| {
                             if view
                                 .viewport
-                                .measure(i, hot, f64::from(f32::from(b.size.height)))
+                                .measure(i, hot, f64::from(f32::from(b.size.height))) && hot == layout_hot
                             {
                                 cx.notify()
                             }
@@ -1102,7 +1190,7 @@ impl PlayingMusicView {
             scroll = scroll.child(super::interlude::Dots {top:y as f32, playing_motion:self.stage.full_motion});
         }
         scroll = scroll.child(lyric_css::surface(stage::audit("pm-lyrics-list", list).absolute(), css::semantic("div", &["lyrics-list"])));
-        lyric_css::surface(column.child(head).child(super::lyric_mask::wrap(css::surface(scroll, "div", &["lyrics-scroll"]), self.viewport.mask.clone())), lyric_css::column(&m.appearance, false)).into_any_element()
+        lyric_css::surface(column.child(head).child(super::lyric_mask::wrap(css::surface(scroll, "div", &["lyrics-scroll"]), self.viewport.mask.clone(), covered)), lyric_css::column(&m.appearance, false)).into_any_element()
     }
 }
 
@@ -1159,6 +1247,87 @@ mod tests {
         controller.tick_layout(&model, &timeline, 0.04, false, false, &viewport, true);
         assert_eq!(controller.playhead.scroll_to_index, 3);
         assert_eq!(controller.last_layout.as_ref().unwrap().lines[3].top, 215.);
+    }
+
+    #[test]
+    fn current_style_is_measured_first_and_alternate_is_cached_until_resize() {
+        let mut viewport = Viewport::default();
+        viewport.size(700., 500.);
+        for (index, hot) in [(0, true), (91, false)] {
+            assert!(viewport.needs_measurement(index, hot, hot, index));
+            assert!(!viewport.needs_measurement(index, !hot, hot, index));
+            viewport.measure(index, hot, 60.);
+            assert!(viewport.needs_measurement(index, !hot, hot, index));
+            assert_eq!(viewport.needs_measurement(index, !hot, hot, index + 1), hot);
+            viewport.measure(index, !hot, 108.);
+            for active in [true, false] {
+                assert!(!viewport.needs_measurement(index, active, active, index));
+                assert!(!viewport.needs_measurement(index, !active, active, index));
+            }
+        }
+        viewport.size(420., 500.);
+        assert!(viewport.needs_measurement(91, true, true, 92));
+    }
+
+    #[test]
+    fn capped_list_keeps_wrapping_until_the_content_width_changes() {
+        let mut viewport = Viewport::default();
+        viewport.resize(800., 500., 420.);
+        viewport.measure(5, false, 145.);
+        viewport.measure(5, true, 167.);
+        let revision = viewport.revision;
+        assert!(viewport.resize(420., 540., 420.));
+        assert_eq!(viewport.width, Some(420.));
+        assert_eq!(viewport.measured[5], [Some(145.), Some(167.)]);
+        assert_eq!(viewport.revision, revision);
+        assert!(viewport.resize(419., 540., 420.));
+        assert!(viewport.measured.is_empty());
+    }
+
+    #[test]
+    fn late_wrapping_reflows_browse_without_following_the_new_playhead() {
+        let (mut model, mut viewport) = browse_fixture();
+        let timeline = build_lyric_timeline(&model.lines);
+        let mut controller = PlayingMusicStageController::default();
+        let boundary = controller.tick_at(&model, &timeline, 0., true, true, &viewport).scroll_boundary;
+        viewport.browse_by(90., boundary, Instant::now());
+        let old = controller.tick_at(&model, &timeline, 0., false, false, &viewport);
+        let anchor = old.lines[2].top;
+        let below = old.lines[4].top;
+
+        model.position_sec = 8.2;
+        assert!(viewport.measure(3, false, 145.));
+        assert!(viewport.measure(3, true, 220.));
+        let reflow = controller.tick_at(&model, &timeline, 0.04, false, false, &viewport);
+        assert_eq!(reflow.lines[2].top, anchor);
+        assert_eq!(reflow.lines[4].top, below + 85.);
+        assert_eq!(reflow.scroll_boundary[1], boundary[1] + 85.);
+        assert_eq!(controller.playhead.scroll_to_index, 4);
+        assert!(!viewport.measure(3, false, 145.1));
+        viewport.browse_until = None;
+        viewport.offset = 0.;
+        let live = controller.tick_at(&model, &timeline, 0., false, false, &viewport);
+        assert_eq!(live.lines[4].top, 215.);
+    }
+
+    #[test]
+    fn browse_measurements_only_span_the_wheel_path_and_are_batched() {
+        let (_, mut viewport) = browse_fixture();
+        let mut remaining = BROWSE_BATCH;
+        assert!(!viewport.measure_on_path(-900., 70., &mut remaining));
+        viewport.browse_by(2900., [-4000., 4000.], Instant::now());
+        assert!(!viewport.measure_on_path(-3000., 70., &mut remaining));
+        assert!(!viewport.measure_on_path(900., 70., &mut remaining));
+        assert_eq!(remaining, BROWSE_BATCH);
+        let count = (0..30).filter(|i| {
+            viewport.measure_on_path(-2900. + f64::from(*i) * 70., 70., &mut remaining)
+        }).count();
+        assert_eq!(count, BROWSE_BATCH);
+        let mut remaining = BROWSE_BATCH;
+        viewport.browse_by(-5800., [-4000., 4000.], Instant::now());
+        assert!(viewport.measure_on_path(3300., 70., &mut remaining));
+        assert!(!viewport.measure_on_path(3500., 70., &mut remaining));
+        assert!(!viewport.measure_on_path(-900., 70., &mut remaining));
     }
 
     #[test]
@@ -1333,6 +1502,34 @@ mod tests {
         assert_eq!(stacked.cover, 180.);
         assert_eq!(stacked.cover_shift, 0.);
         assert_eq!(stage::StageGeometry::resolve(1920., 1000., true, &a).cover_shift, 0.);
+    }
+    #[test]
+    fn song_details_stay_above_the_player_bar() {
+        let a = LyricsAppearanceSettings::default();
+        for (h, bar) in [(692., 134.), (800., 134.), (883., 134.), (692., 72.), (1000., 72.)] {
+            for single in [false, true] {
+                let plain = stage::StageGeometry::resolve(1280., h, single, &a);
+                let g = plain.clear_player_bar(h, bar);
+                // The column is centred between the paddings, with its lift below it.
+                let height = g.cover + 180. + g.cover_lift;
+                let ends_at = (g.top + h - g.bottom + height) * 0.5 - g.cover_lift;
+                assert!(ends_at <= h - bar + 0.01, "{h} {bar} {single}: {ends_at}");
+                assert!(ends_at - g.cover - 180. >= g.top - 0.01, "{h} {bar} {single}");
+            }
+        }
+        // A window with room to spare looks as it did.
+        let roomy = stage::StageGeometry::resolve(1920., 1080., false, &a);
+        let g = roomy.clear_player_bar(1080., 134.);
+        assert_eq!((g.cover, g.cover_lift), (roomy.cover, 0.));
+    }
+    #[test]
+    fn lyrics_end_above_a_bar_they_would_show_through() {
+        let mut v = Viewport { bar_height: 134., ..Default::default() };
+        assert_eq!(v.covered(28.), 0.);
+        v.bar_see_through = true;
+        assert_eq!(v.covered(28.), 106.);
+        v.bar_height = 0.;
+        assert_eq!(v.covered(28.), 0.);
     }
     #[test]
     fn cover_is_centred_left_of_the_lyrics_at_every_resolution_and_scale() {

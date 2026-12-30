@@ -160,12 +160,10 @@ pub const MINI_PLAYER_WIDTH_INSET_PX: f32 = 24.0;
 
 /// Compact bottom-attached strip base height without visualizer stage (`72px`).
 pub const COMPACT_PLAYER_HEIGHT_PX: f32 = 72.0;
-/// Compact playing-page skyline visualizer stage height (`--te-compact-visualizer-height: 138px`).
-pub const COMPACT_VISUALIZER_STAGE_HEIGHT_PX: f32 = 138.0;
-/// Compact total height when visualizer stage is active on desktop (`216px = 138px + 78px`).
-pub const COMPACT_PLAYER_VISUALIZER_DESKTOP_HEIGHT_PX: f32 = 216.0;
-/// Compact total height when visualizer stage is active below `760px` (`174px`).
-pub const COMPACT_PLAYER_VISUALIZER_NARROW_HEIGHT_PX: f32 = 174.0;
+/// Strip above the compact controls for the playing page's spectrum: 44px bars plus a little air.
+pub const COMPACT_VISUALIZER_STAGE_HEIGHT_PX: f32 = 56.0;
+/// Compact total height while the spectrum is shown; the controls below it keep `78px`.
+pub const COMPACT_PLAYER_VISUALIZER_HEIGHT_PX: f32 = COMPACT_VISUALIZER_STAGE_HEIGHT_PX + 78.0;
 /// Compact top-edge progress hairline visible thickness (`2px`).
 pub const COMPACT_PROGRESS_LINE_HEIGHT_PX: f32 = 2.0;
 /// Compact top-edge progress seek hit band height (`9px`).
@@ -238,7 +236,7 @@ pub fn resolve_player_bar_presentation(
     }
 }
 
-/// All 14 rearrangeable controls assignable across left/center/right player bar regions (`src/shared/playerBarLayout.ts`).
+/// All 15 rearrangeable controls assignable across left/center/right player bar regions (`src/shared/playerBarLayout.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PlayerBarControlId {
@@ -248,6 +246,7 @@ pub enum PlayerBarControlId {
     PlayPause,
     Time,
     Favorite,
+    AddToPlaylist,
     PlayMode,
     Volume,
     Queue,
@@ -258,7 +257,7 @@ pub enum PlayerBarControlId {
     ExitPlayingPage,
 }
 
-/// Ordered canonical slice of all 14 `PlayerBarControlId` values.
+/// Ordered canonical slice of all 15 `PlayerBarControlId` values.
 pub const ALL_PLAYER_BAR_CONTROLS: &[PlayerBarControlId] = &[
     PlayerBarControlId::Cover,
     PlayerBarControlId::TrackInfo,
@@ -266,6 +265,7 @@ pub const ALL_PLAYER_BAR_CONTROLS: &[PlayerBarControlId] = &[
     PlayerBarControlId::PlayPause,
     PlayerBarControlId::Time,
     PlayerBarControlId::Favorite,
+    PlayerBarControlId::AddToPlaylist,
     PlayerBarControlId::PlayMode,
     PlayerBarControlId::Volume,
     PlayerBarControlId::Queue,
@@ -309,6 +309,7 @@ impl Default for PlayerBarLayoutSettings {
                 center: vec![PlayerBarControlId::Transport],
                 right: vec![
                     PlayerBarControlId::Favorite,
+                    PlayerBarControlId::AddToPlaylist,
                     PlayerBarControlId::PlayMode,
                     PlayerBarControlId::Volume,
                     PlayerBarControlId::Queue,
@@ -333,6 +334,7 @@ impl Default for PlayerBarLayoutSettings {
                     PlayerBarControlId::Cover,
                     PlayerBarControlId::TrackInfo,
                     PlayerBarControlId::Favorite,
+                    PlayerBarControlId::AddToPlaylist,
                     PlayerBarControlId::MiniPlayer,
                 ],
                 center: vec![
@@ -578,11 +580,7 @@ pub fn resolve_player_bar_geometry(model: &ShellViewModel) -> PlayerBarGeometry 
         PlayerBarMode::Compact => {
             let visualizer_active = model.window.immersive && model.compact_visualizer_enabled;
             let height = if visualizer_active {
-                if vw <= BREAKPOINT_SHELL_COMPACT_PX {
-                    COMPACT_PLAYER_VISUALIZER_NARROW_HEIGHT_PX
-                } else {
-                    COMPACT_PLAYER_VISUALIZER_DESKTOP_HEIGHT_PX
-                }
+                COMPACT_PLAYER_VISUALIZER_HEIGHT_PX
             } else {
                 COMPACT_PLAYER_HEIGHT_PX
             };
@@ -939,13 +937,24 @@ pub(crate) fn custom_player_colors(
     ))
 }
 
+const COMPACT_DARK_SURFACE: gpui::Rgba = gpui::Rgba { r: 0x24 as f32 / 255., g: 0x24 as f32 / 255., b: 0x24 as f32 / 255., a: 1. };
+
+/// The bar's own fill. With a spectrum above the controls it stays clear and the backing paints.
+fn solid_bar_background(pigment: Hsla, stage: f32) -> Hsla {
+    if stage > 0. {
+        rgba(0x00000000).into()
+    } else {
+        Hsla { a: 1., ..pigment }
+    }
+}
+
 fn bar_palette(model: &ShellViewModel, shape: PlayerBarMode) -> (Hsla, Hsla, Hsla, Hsla, Hsla) {
     let dark = model.theme_mode == ThemeMode::Dark || model.window.immersive;
     let bg = if shape == PlayerBarMode::Compact {
         if model.window.immersive && model.compact_visualizer_enabled {
             rgba(0x00000000).into()
         } else if dark {
-            rgb(0x242424).into()
+            COMPACT_DARK_SURFACE.into()
         } else {
             rgb(0xf8fafc).into()
         }
@@ -1147,6 +1156,13 @@ fn control_icon_button(
                 "喜欢"
             }
         }
+        ShellAction::QueueAddEntryToPlaylist { .. } => {
+            if is_en {
+                "Add to playlist"
+            } else {
+                "加入歌单"
+            }
+        }
         ShellAction::CyclePlayMode => match slot {
             ThemeIconSlot::PlaybackListLoop => {
                 if is_en {
@@ -1249,6 +1265,9 @@ fn control_icon_button(
             vec!["icon-btn", "favorite-btn", "player-misc-icon"]
         }
         ShellAction::CyclePlayMode => vec!["ctrl-btn", "mode-btn-right", "player-misc-icon"],
+        ShellAction::QueueAddEntryToPlaylist { .. } => {
+            vec!["icon-btn", "add-to-playlist-btn", "player-misc-icon"]
+        }
         ShellAction::ToggleQueueDrawer => vec!["icon-btn", "track-menu-button"],
         ShellAction::ToggleHifiPanel => vec!["icon-btn", "player-misc-icon", "hifi-toggle-button"],
         ShellAction::OpenEqualizer => vec!["icon-btn", "equalizer-btn", "player-misc-icon"],
@@ -2121,6 +2140,35 @@ fn render_player_control(
                     .clone()
                     .map(ShellAction::ToggleOccurrenceFavorite)
                     .unwrap_or(ShellAction::ToggleFavorite),
+                actions.clone(),
+            ))
+        }
+        PlayerBarControlId::AddToPlaylist => {
+            // The picker works on a queue entry, and a live stream is not a song to keep.
+            let entry_id = model
+                .queue
+                .selected_entry_id
+                .clone()
+                .filter(|_| !is_empty && !pb.is_live)?;
+            Some(control_icon_button(
+                is_standard,
+                dark,
+                model.window.immersive,
+                custom_ink,
+                locale,
+                "pb-add-playlist",
+                ThemeIconSlot::LibraryAdd,
+                icon_px,
+                btn_box,
+                false,
+                ink,
+                accent,
+                chip_bg,
+                ShellAction::QueueAddEntryToPlaylist {
+                    queue_id: model.queue.queue_id.clone(),
+                    revision: model.queue.revision,
+                    entry_id,
+                },
                 actions.clone(),
             ))
         }
@@ -3676,10 +3724,14 @@ pub(crate) fn render_player_bar_interactive_with_theme(
         .as_ref()
         .map(|v| &v[usize::from(dark)]);
     let mode = material.map_or(Mode::Theme, |v| v.mode);
+    // The compact spectrum stands on the playing page itself: a material behind it would be a
+    // solid block across the page, so everything below only backs the controls.
+    let stage = geometry.visualizer_stage_height_px;
     let pigment = material
         .filter(|m| m.color_source == Source::Custom)
         .and_then(|m| twilight_ui::parse_css_color(&m.color))
-        .unwrap_or(bg);
+        // With the spectrum the bar itself is clear; as a tint that would come out pure black.
+        .unwrap_or(if stage > 0. { COMPACT_DARK_SURFACE.into() } else { bg });
     let use_gpu_glass = (mode == Mode::Theme && is_standard && model.liquid_glass_chrome)
         || mode == Mode::LiquidGlass;
     let standard_blur = is_standard && mode == Mode::Theme && !use_gpu_glass;
@@ -3732,7 +3784,7 @@ pub(crate) fn render_player_bar_interactive_with_theme(
         .bg(if use_gpu_glass || mode == Mode::Frosted || standard_blur {
             rgba(0x00000000).into()
         } else if mode == Mode::Solid {
-            Hsla { a: 1., ..pigment }
+            solid_bar_background(pigment, stage)
         } else if idle && dark {
             rgb(0x121315).into()
         } else {
@@ -3775,15 +3827,24 @@ pub(crate) fn render_player_bar_interactive_with_theme(
 
     bar.style().corner_radii = geometry.corner_radii.to_gpui_refinement();
 
+    let mut backing = div()
+        .absolute()
+        .top(px(stage))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .when(stage > 0. && mode == Mode::Solid, |d| {
+            d.bg(Hsla { a: 1., ..pigment })
+        });
     if standard_blur {
-        bar = bar
+        backing = backing
             .child(
                 twilight_ui::BackdropBlur::new("player-bar-standard-blur", px(24.))
                     .rounded_filter(px(geometry.corner_radii.top_left), 1.24),
             )
             .child(standard::rounded_tint(bg, geometry.corner_radii));
     } else if use_gpu_glass {
-        bar = bar
+        backing = backing
             .child(render_liquid_glass_backdrop(
                 model,
                 geometry.corner_radii,
@@ -3803,7 +3864,7 @@ pub(crate) fn render_player_bar_interactive_with_theme(
     } else if mode == Mode::Frosted
         && let Some(m) = material
     {
-        bar = bar
+        backing = backing
             .child(
                 twilight_ui::BackdropBlur::new("player-bar-material-blur", px(m.blur as f32))
                     .rounded_filter(
@@ -3820,7 +3881,7 @@ pub(crate) fn render_player_bar_interactive_with_theme(
             ));
     }
 
-    bar = bar.child(twilight_ui::appearance_skin::AppearanceSkin::new(
+    backing = backing.child(twilight_ui::appearance_skin::AppearanceSkin::new(
         twilight_theme::AppearanceLayerScope::PlayerBar,
     ));
     // The decoration is a child of PlayerBar, above its material and below its
@@ -3833,11 +3894,12 @@ pub(crate) fn render_player_bar_interactive_with_theme(
         let mut decoration = twilight_ui::workshop_decoration::WorkshopDecoration::new(
             twilight_theme::WorkshopSurface::Player,
             geometry.bounds.width,
-            geometry.bounds.height,
+            geometry.bounds.height - stage,
         );
         decoration.state.listening = model.playback.is_playing;
-        bar = bar.child(decoration);
+        backing = backing.child(decoration);
     }
+    bar = bar.child(backing);
     if geometry.presentation.mode == PlayerBarMode::Compact
         && geometry.visualizer_stage_height_px > 0.0
     {
@@ -3854,26 +3916,37 @@ pub(crate) fn render_player_bar_interactive_with_theme(
             },
             COMPACT_VISUALIZER_BAND_COUNT,
         );
-        let mut skyline = div()
-            .flex()
-            .flex_row()
-            .items_end()
-            .w_full()
-            .h(px(geometry.visualizer_stage_height_px))
-            .gap(px(1.0))
-            .px(px(1.0))
-            .pb(px(3.0));
-        for level in bands {
-            let h_px = (44.0 * level.max(0.07)).clamp(3.0, 44.0);
-            skyline = skyline.child(div().flex_1().h(px(h_px)).rounded_full().bg(accent.opacity(
-                if model.playback.is_playing {
-                    0.68
-                } else {
-                    0.30
+        let ink = accent.opacity(if model.playback.is_playing { 0.68 } else { 0.30 });
+        // One layout box for the strip. The bars never overlap, so they can share a layer.
+        bar = bar.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    // Equal flex widths, with 1px between bars and at either end.
+                    let pitch = (bounds.size.width.as_f32() - 1.) / bands.len() as f32;
+                    let width = pitch - 1.;
+                    if width <= 0. {
+                        return;
+                    }
+                    let bottom = bounds.bottom() - px(3.);
+                    window.paint_layer(|window| {
+                        for (index, level) in bands.into_iter().enumerate() {
+                            let height = (44. * level.max(0.07)).clamp(3., 44.);
+                            let x = bounds.origin.x + px(1. + index as f32 * pitch);
+                            let rect = gpui::Bounds::new(
+                                point(x, bottom - px(height)),
+                                gpui::size(px(width), px(height)),
+                            );
+                            window.paint_quad(
+                                gpui::fill(rect, ink).corner_radii(px(width.min(height) * 0.5)),
+                            );
+                        }
+                    });
                 },
-            )));
-        }
-        bar = bar.child(skyline);
+            )
+            .w_full()
+            .h(px(geometry.visualizer_stage_height_px)),
+        );
     }
 
     bar = bar.child(

@@ -1722,6 +1722,11 @@ struct FramePacer {
 }
 
 impl FramePacer {
+    fn earliest_retry(&self, interval: Duration) -> Instant {
+        self.last_frame.expect("only a paced frame can be deferred")
+            + interval.saturating_sub(FRAME_INTERVAL_TOLERANCE)
+    }
+
     fn should_defer(&mut self, now: Instant, minimum_interval: Option<Duration>) -> bool {
         if let Some(interval) = minimum_interval
             && let Some(last_frame) = self.last_frame
@@ -2301,10 +2306,9 @@ impl Window {
                 // arrived re-entrantly while a draw is on this thread's stack
                 // (e.g. via a nested message pump in the Windows window
                 // procedure), drawing would nest draws, and even touching the
-                // App would panic on its already-mutable borrow. Skip instead;
-                // the platform leaves the window invalidated (or re-invalidates
-                // it), so a fresh request arrives once the in-progress draw
-                // unwinds. Remember force_render so the deferred frame still
+                // App would panic on its already-mutable borrow. Re-arm the
+                // platform without borrowing App: it may have validated the
+                // paint region already. Remember force_render so the deferred frame still
                 // bypasses the view cache.
                 //
                 // Returning here skips `complete_frame`, which on Wayland would
@@ -2315,6 +2319,7 @@ impl Window {
                 if draw_in_progress() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
+                    invalidator.wake_platform();
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
                     return;
@@ -2326,7 +2331,13 @@ impl Window {
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
                 let power_state = handle
-                    .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
+                    .update(&mut cx, |_, _window, cx| {
+                        #[cfg(feature = "profiler")]
+                        {
+                            _window.window_profiler.frame_callbacks += 1;
+                        }
+                        (cx.thermal_state(), cx.power_mode())
+                    })
                     .with_context(|| {
                         format!(
                             "reading power state for frame request for window {:?}",
@@ -2374,7 +2385,7 @@ impl Window {
                     // Don't lose a pending forced render to throttling.
                     deferred_force_render |= force_render;
                     // Deferred by throttling: ask demand-driven platforms to retry.
-                    handle
+                    let scheduled = handle
                         .update(&mut cx, |_, window, _| {
                             // Animation limits only apply without other demand,
                             // so no input or invalidation waits on them.
@@ -2384,7 +2395,17 @@ impl Window {
                             {
                                 window.window_profiler.record_frame_throttled();
                             }
+                            if inactive_without_high_rate_input
+                                && let Some(interval) = inactive_frame_interval
+                                && Some(interval) == min_frame_interval
+                                && window.platform_window.schedule_inactive_frame(
+                                    frame_pacer.earliest_retry(interval),
+                                )
+                            {
+                                return true;
+                            }
                             window.platform_window.schedule_frame();
+                            false
                         })
                         .with_context(|| {
                             format!(
@@ -2395,7 +2416,9 @@ impl Window {
                         .log_err();
                     // The demand is still unserved; platforms that stop
                     // requesting frames for idle windows need a wakeup to retry.
-                    invalidator.wake_platform();
+                    if scheduled != Some(true) {
+                        invalidator.wake_platform();
+                    }
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_frame_skipped(
                         window_id,
@@ -2479,15 +2502,28 @@ impl Window {
                         .log_err();
                 }
 
-                handle
+                let paced_followup = handle
                     .update(&mut cx, |_, window, _| {
                         if window.invalidator.is_dirty()
                             || window.needs_present.get()
                             || !window.next_frame_callbacks.borrow().is_empty()
                             || window.scene_animation_interval.get().is_some()
                         {
+                            // Schedule the next eligible tick directly. An immediate
+                            // animation wake would just re-enter should_defer.
+                            if has_frame_demand && inactive_without_high_rate_input
+                                && !active.get()
+                                && let Some(interval) = inactive_frame_interval
+                                && Some(interval) == min_frame_interval
+                                && window.platform_window.schedule_inactive_frame(
+                                    frame_pacer.earliest_retry(interval),
+                                )
+                            {
+                                return true;
+                            }
                             window.platform_window.schedule_frame();
                         }
+                        false
                     })
                     .with_context(|| {
                         format!(
@@ -2502,10 +2538,10 @@ impl Window {
                 // after this frame (the window was re-invalidated mid-draw, or
                 // animations scheduled next-frame callbacks), re-arm the frame
                 // source explicitly.
-                if invalidator.is_dirty()
+                if paced_followup != Some(true) && (invalidator.is_dirty()
                     || needs_present.get()
                     || !next_frame_callbacks.borrow().is_empty()
-                    || scene_animation_interval.get().is_some()
+                    || scene_animation_interval.get().is_some())
                 {
                     invalidator.wake_platform();
                 }
@@ -3272,7 +3308,7 @@ impl Window {
         }
     }
 
-    /// Linux (wayland) only: Set the window's input region, the area that receives pointer
+    /// Linux (X11 and Wayland): Set the window's input region, the area that receives pointer
     /// and touch input. Events outside it pass through to whatever is below the window.
     ///
     /// - `Some(rects)` restricts input to the union of `rects`, in window coordinates.
@@ -3280,6 +3316,26 @@ impl Window {
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
         self.platform_window.set_input_region(region);
+    }
+
+    /// Whether an interactive move must be initiated by the compositor (xdg-toplevel).
+    pub fn compositor_positions_window(&self) -> bool {
+        self.platform_window.compositor_positions_window()
+    }
+
+    /// Apply desktop overlay geometry in logical display coordinates.
+    pub fn set_overlay_bounds(&mut self, bounds: Bounds<Pixels>) {
+        self.platform_window.set_overlay_bounds(bounds);
+    }
+
+    /// Change desktop overlay stacking and task-list membership where supported.
+    pub fn set_overlay_level(&self, above: bool, taskbar: bool) {
+        self.platform_window.set_overlay_level(above, taskbar);
+    }
+
+    /// Query the live platform pointer, including when the window ignores mouse events.
+    pub fn platform_mouse_position(&self) -> Point<Pixels> {
+        self.platform_window.mouse_position()
     }
 
     /// Return the `WindowBounds` to indicate that how a window should be opened
@@ -3642,7 +3698,8 @@ impl Window {
     /// displays report their maximum rate. Returns `None` when the platform
     /// doesn't report it.
     pub fn refresh_interval(&self, cx: &App) -> Option<Duration> {
-        cx.display_refresh_interval(self.display_id?)
+        self.platform_window.monitor_refresh_interval()
+            .or_else(|| cx.display_refresh_interval(self.display_id?))
     }
 
     /// Registers a callback invoked when the window moves to another display
@@ -4540,7 +4597,7 @@ impl Window {
                 if custom.needs_follow_up_frame())
         }));
         #[cfg(not(target_os = "windows"))]
-        self.needs_present.set(false);
+        self.needs_present.set(self.rendered_frame.scene.is_adapting_to_backdrop());
         profiling::finish_frame!();
     }
 
@@ -4654,7 +4711,7 @@ impl Window {
         #[cfg(feature = "profiler")]
         let request_layout_start = Instant::now();
         #[cfg(feature = "profiler")]
-        let prepaint_start = Instant::now();
+        let (mut request_time, mut layout_time) = (Duration::ZERO, Duration::ZERO);
         let mut attempts = 0;
         let mut root_element = loop {
             attempts += 1;
@@ -4663,6 +4720,8 @@ impl Window {
             let requested_autoscroll = self.requested_autoscroll;
             let window_control_count = self.next_frame.window_control_hitboxes.len();
             let result = self.transact(|window| {
+                #[cfg(feature = "profiler")]
+                let pass_start = Instant::now();
                 let mut element = window.root.as_ref().unwrap().clone().into_any_element();
                 let layout_id = element.request_layout(window, cx);
                 window
@@ -4670,7 +4729,15 @@ impl Window {
                     .as_mut()
                     .unwrap()
                     .stretch_auto_size_to_fill(layout_id, root_size, scale_factor);
-                element.prepaint_as_root(Point::default(), root_size.into(), window, cx);
+                #[cfg(feature = "profiler")]
+                let layout_start = Instant::now();
+                element.layout_as_root(root_size.into(), window, cx);
+                #[cfg(feature = "profiler")]
+                {
+                    request_time += layout_start.duration_since(pass_start);
+                    layout_time += Instant::now().duration_since(layout_start);
+                }
+                element.prepaint_at(Point::default(), window, cx);
                 window.prepaint_deferred_draws(0, cx);
                 if window.layout_retry_requested && attempts < 8 {
                     Err(())
@@ -4765,11 +4832,11 @@ impl Window {
 
         #[cfg(feature = "profiler")]
         self.window_profiler
-            .record_draw_phases(profiler::DrawPhases {
-                request_layout: prepaint_start.duration_since(request_layout_start),
-                prepaint: paint_start.duration_since(prepaint_start),
+            .record_root_phases(profiler::DrawPhases {
+                request_layout: request_time,
+                prepaint: paint_start.duration_since(request_layout_start) - request_time,
                 paint: Instant::now().duration_since(paint_start),
-            });
+            }, layout_time, attempts);
 
         // a11y may have been activated/deactivated halfway through the frame
         let a11y_active_start_of_frame = self.a11y.is_active();
@@ -5308,7 +5375,8 @@ impl Window {
         result
     }
 
-    pub(crate) fn with_element_opacity<R>(
+    /// Multiply the inherited opacity for a paint subtree.
+    pub fn with_element_opacity<R>(
         &mut self,
         opacity: Option<f32>,
         f: impl FnOnce(&mut Self) -> R,
@@ -5682,6 +5750,16 @@ impl Window {
         });
     }
 
+    /// Apply a per-primitive vertical fade without tinting the backdrop.
+    pub fn paint_vertical_fade<R>(&mut self, bounds: Bounds<Pixels>, coverage: fn(f32) -> f32, draw: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint();
+        let bounds = bounds.scale(self.scale_factor());
+        self.next_frame.scene.push_vertical_fade(bounds, coverage);
+        let result = draw(self);
+        self.next_frame.scene.pop_vertical_fade();
+        result
+    }
+
     /// Fade a text run while keeping its original glyph alpha available for retained-paint
     /// replay. This changes only sprite opacity, not layout, hit testing, or draw batching.
     pub fn paint_retained_ink<R>(&mut self, opacity: f32, draw: impl FnOnce(&mut Self) -> R) -> R {
@@ -5912,7 +5990,13 @@ impl Window {
 
         let is_rectangle =
             quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
-        if has_background && is_rectangle {
+        // A tiny rounded fill costs less as one shaded quad than an interior
+        // and four separately clipped strips (e.g. a halftone cover).
+        let tiny_fill = !has_border
+            && quad.border_widths == Edges::default()
+            && quad.bounds.size.width.0 <= 12.
+            && quad.bounds.size.height.0 <= 12.;
+        if has_background && (is_rectangle || tiny_fill) {
             self.next_frame.scene.insert_primitive(quad);
             return;
         }
@@ -6255,6 +6339,12 @@ impl Window {
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {
                 opacity_ramp: effect.device_ramp(scale_factor),
+                #[cfg(not(windows))]
+                projected_x: [0.; 4],
+                #[cfg(not(windows))]
+                projected_y: [0.; 4],
+                #[cfg(not(windows))]
+                projected_w: [0.; 4],
                 texture_coordinates: Bounds::new(point(0., 0.), size(1., 1.)),
                 corner_bounds: bounds,
                 order: 0,
@@ -6384,6 +6474,9 @@ impl Window {
             frame_index,
             grayscale,
             true,
+            None,
+            #[cfg(not(windows))]
+            None,
         )
     }
 
@@ -6409,7 +6502,61 @@ impl Window {
             frame_index,
             grayscale,
             false,
+            None,
+            #[cfg(not(windows))]
+            None,
         )
+    }
+
+    /// Restrict sampling to a video sub-rectangle, retaining the element's own
+    /// rounded clip instead of rounding the letterbox and crop boundaries.
+    #[cfg(not(windows))]
+    pub fn paint_cropped_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        picture: Bounds<Pixels>,
+        source: Bounds<Pixels>,
+        radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+    ) -> Result<()> {
+        self.paint_image_impl(bounds, picture, radii, data, 0, false, false, Some(source), None)
+    }
+
+    /// Paint a textured quad from screen-space (x, y, clip-w) vertices in
+    /// top-left, top-right, bottom-left, bottom-right order. The local clip
+    /// remains in the image's own axes, even under a perspective projection.
+    #[cfg(not(windows))]
+    pub fn paint_projected_image(
+        &mut self,
+        vertices: [[f32; 3]; 4],
+        local_size: Size<Pixels>,
+        uv: Bounds<f32>,
+        radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+    ) -> Result<()> {
+        if vertices.iter().any(|v| v[2] <= 0. || !v.iter().all(|n| n.is_finite())) {
+            return Ok(());
+        }
+        let extent = |axis: usize| {
+            let values = vertices.map(|v| v[axis]);
+            let lo = values.into_iter().fold(f32::INFINITY, f32::min);
+            let hi = values.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            (lo, hi - lo)
+        };
+        let (left, width) = extent(0);
+        let (top, height) = extent(1);
+        if width <= 0. || height <= 0. || local_size.width <= px(0.) || local_size.height <= px(0.) {
+            return Ok(());
+        }
+        let bounds = Bounds::new(point(px(left), px(top)), size(px(width), px(height)));
+        let projection = [
+            vertices.map(|v| (v[0] - left) / width),
+            vertices.map(|v| (v[1] - top) / height),
+            vertices.map(|v| v[2]),
+        ];
+        self.paint_image_impl(bounds, bounds, radii, data, frame_index, false, false, None,
+            Some((projection, local_size, uv)))
     }
 
     fn paint_image_impl(
@@ -6421,10 +6568,13 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
         snap_image: bool,
+        sample_clip: Option<Bounds<Pixels>>,
+        #[cfg(not(windows))] projection: Option<([[f32; 4]; 3], Size<Pixels>, Bounds<f32>)>,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let visible_bounds = bounds.intersect(&image_bounds);
+        let visible_bounds = sample_clip.map_or(visible_bounds, |clip| visible_bounds.intersect(&clip));
         if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
             return Ok(());
         }
@@ -6490,15 +6640,33 @@ impl Window {
             ),
         );
 
+        let corner_bounds = self.snap_bounds(bounds);
+        #[cfg(not(windows))]
+        let ([projected_x, projected_y, projected_w], corner_bounds, texture_coordinates) =
+            match projection {
+                Some((vertices, local, uv)) => (vertices, Bounds::new(bounds.origin, local).scale(self.scale_factor()), uv),
+                None => ([[0.; 4]; 3], corner_bounds, texture_coordinates),
+            };
         let corner_radii = corner_radii
-            .clamp_radii_for_quad_size(bounds.size)
+            .clamp_radii_for_quad_size({
+                #[cfg(not(windows))]
+                { projection.map_or(bounds.size, |(_, local, _)| local) }
+                #[cfg(windows)]
+                { bounds.size }
+            })
             .scale(self.scale_factor());
         let opacity = self.element_opacity();
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             opacity_ramp: [0.0; 4],
             texture_coordinates,
-            corner_bounds: self.snap_bounds(bounds),
+            corner_bounds,
+            #[cfg(not(windows))]
+            projected_x,
+            #[cfg(not(windows))]
+            projected_y,
+            #[cfg(not(windows))]
+            projected_w,
             order: 0,
             clamp_to_edge: 1,
             grayscale: grayscale.into(),
@@ -6520,7 +6688,7 @@ impl Window {
         bounds: Bounds<Pixels>,
         image_buffer: CFRetained<CVPixelBuffer>,
     ) {
-        use crate::PaintSurface;
+        use crate::{PaintSurface, PaintSurfaceSource};
 
         self.invalidator.debug_assert_paint();
 
@@ -6530,7 +6698,41 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            corner_radii: Corners::default(),
+            source: PaintSurfaceSource::CoreVideo(image_buffer),
+        });
+    }
+
+    /// Replaces the pixels already painted within `bounds` with an effect
+    /// computed from them. Lengths in `effect` are device pixels.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(not(target_os = "windows"))]
+    pub fn paint_backdrop(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        effect: crate::BackdropEffect,
+    ) {
+        use crate::{PaintBackdrop, PaintSurface, PaintSurfaceSource};
+
+        self.invalidator.debug_assert_paint();
+
+        if bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+            return;
+        }
+        let opacity = self.element_opacity();
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(bounds.size)
+            .scale(self.scale_factor());
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            corner_radii,
+            source: PaintSurfaceSource::Backdrop(PaintBackdrop { effect, opacity }),
         });
     }
 
@@ -6578,6 +6780,19 @@ impl Window {
             corner_radii,
             source,
         });
+    }
+
+    /// Record a portable custom surface into the current paint layer.
+    #[cfg(not(windows))]
+    pub fn paint_custom_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        surface: std::sync::Arc<dyn crate::CustomGpuSurface>,
+    ) {
+        if bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO { return; }
+        let corners = corner_radii.clamp_radii_for_quad_size(bounds.size);
+        self.with_content_mask(Some(ContentMask { bounds }), |w| surface.paint_gpui(w, bounds, corners));
     }
 
     /// Paint a custom DX11 shader surface into the scene at the current z-index.
@@ -10279,6 +10494,20 @@ mod tests {
                 assert_eq!(window.insets(), crate::WindowInsets::default());
             })
             .unwrap();
+    }
+
+    #[test]
+    fn frame_throttle_retry_matches_the_first_eligible_instant() {
+        let mut pacer = super::FramePacer::default();
+        let start = super::Instant::now();
+        let interval = Duration::from_micros(33_333);
+        assert!(!pacer.should_defer(start, Some(interval)));
+        for step in 1..=3 {
+            let due = pacer.earliest_retry(interval);
+            assert_eq!(due, start + interval * step - super::FRAME_INTERVAL_TOLERANCE);
+            assert!(pacer.should_defer(due - Duration::from_micros(1), Some(interval)));
+            assert!(!pacer.should_defer(due, Some(interval)));
+        }
     }
 
     #[test]

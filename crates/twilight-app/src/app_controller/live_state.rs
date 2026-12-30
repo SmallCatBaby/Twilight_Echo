@@ -50,7 +50,7 @@ impl TwilightDesktopApp {
     }
 
     pub(super) fn tick_live_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tick_local_domain();
+        self.tick_local_domain(cx);
         self.tick_window_domain();
         if !self.audio_presentation_suspended {
             self.tick_dsp_domain(window, cx);
@@ -65,6 +65,8 @@ impl TwilightDesktopApp {
         self.tick_shell_notices(cx);
         wallpaper_movie::webview_experience::tick(self, window, cx);
         self.tick_wallpaper_movie(cx);
+        #[cfg(target_os = "macos")]
+        self.sync_wallpaper_page(window, cx);
         if !self.is_tour_mode
             && let Some(rt) = self.runtime.as_ref()
             && (self.dynamic_island_win.is_some() || rt.experience_host().overlay_visible())
@@ -147,13 +149,23 @@ impl TwilightDesktopApp {
         if let Some(rt) = self.runtime.clone() {
             self.sync_runtime_views(&rt, window, cx);
             let playback = rt.app().playback().try_shared_snapshot();
+            let mut opening = None;
             if let Some(st) = &playback {
                 self.project_playback_clock(&rt, st, telemetry_due, Some(window), cx);
                 self.tick_movie_surface(&rt, st, window, cx);
+            } else {
+                // A switch holds the transport until its audio is open, which can take seconds.
+                // The song it selected is already known, so show that one meanwhile.
+                opening = rt.app().playback().opening_snapshot();
+                if let Some(st) = &opening {
+                    self.playback_stale = false;
+                    self.project_playback_clock(&rt, st, false, Some(window), cx);
+                    self.playback_stale = true;
+                }
             }
             // A busy transport can miss one snapshot. Keep the last projected state in that case.
             self.tick_audio_presentation(&rt, playback.as_deref(), now, telemetry_due, window, cx);
-            self.project_secondary_windows(playback.as_deref(), cx);
+            self.project_secondary_windows(playback.as_deref().or(opening.as_ref()), cx);
         } else {
             self.project_secondary_windows(None, cx);
         }
@@ -235,7 +247,9 @@ impl TwilightDesktopApp {
         cx: &mut Context<Self>,
     ) {
         let page = self.playing_music.read(cx);
-        let active = self.shell.read(cx).model.window.immersive && !page.model.visualizer_open;
+        let active = self.shell.read(cx).model.window.immersive
+            && !page.model.visualizer_open
+            && !page.shows_apple_page();
         if active
             || self.movie.has_surface_work()
             || self.shell.read(cx).model.window.mv_cinema_active
@@ -277,6 +291,20 @@ impl TwilightDesktopApp {
                 if !cinema {
                     page.reset_movie_hover();
                 }
+                // A live video surface can change pixels in place. Without one,
+                // don't invalidate a stationary lyrics page on every 50 ms tick.
+                if projection.surface.is_none()
+                    && page.mv_surface.is_none()
+                    && !page.model.mv_enabled
+                    && !chrome_changed
+                    && page.movie_animating == projection.advancing
+                    && page.model.mv_chrome_revealed == shown
+                    && page.model.movie == projection.controls
+                    && page.model.mv_mode == projection.mode
+                    && page.model.mv_original_audio == projection.wanted
+                {
+                    return;
+                }
                 page.movie_animating = projection.advancing;
                 page.model.mv_chrome_revealed = shown;
                 page.model.movie = projection.controls;
@@ -303,20 +331,23 @@ impl TwilightDesktopApp {
     ) {
         let geometry =
             twilight_shell::player_bar::resolve_player_bar_geometry(&self.shell.read(cx).model);
-        let reserve = if geometry.presentation.hidden
-            || (geometry.presentation.auto_hide && !self.shell.read(cx).model.auto_hide_revealed)
-        {
+        let own_chrome = self.shell.read(cx).model.window.page_owns_chrome;
+        let reserve = if geometry.presentation.hidden || own_chrome {
             0.
+        } else if geometry.presentation.auto_hide && !self.shell.read(cx).model.auto_hide_revealed {
+            // The spectrum stays on screen while the controls are tucked away.
+            geometry.visualizer_stage_height_px
         } else {
             geometry.bounds.height
         };
         self.playing_music
-            .update(cx, |p, _| p.set_bar_reserve(reserve));
+            .update(cx, |p, _| p.set_bar_reserve(reserve, geometry.visualizer_stage_height_px > 0.));
         let playing_stage = self.playing_music.read(cx);
         let stage_visible = self.shell.read(cx).model.window.immersive;
         let stage_visualizer = stage_visible && playing_stage.model.visualizer_open;
         let stage_reacts = stage_visible
             && !stage_visualizer
+            && !own_chrome
             && playing_stage.stage.backdrop == twilight_core::NowPlayingBackground::Fluid
             && playing_stage.stage.full_motion
             && playing_stage.stage.fluid.audio_reactive

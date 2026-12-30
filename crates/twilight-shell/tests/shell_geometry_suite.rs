@@ -19,8 +19,8 @@ use twilight_shell::metrics::{
 };
 use twilight_shell::player_bar::{
     ALL_PLAYER_BAR_CONTROLS, AUTO_HIDE_DELAY_DEFAULT_MS, AUTO_HIDE_REVEAL_THRESHOLD_DEFAULT_PX,
-    AutoHideController, COMPACT_PLAYER_HEIGHT_PX, COMPACT_PLAYER_VISUALIZER_DESKTOP_HEIGHT_PX,
-    COMPACT_PLAYER_VISUALIZER_NARROW_HEIGHT_PX, COMPACT_VISUALIZER_BAND_COUNT,
+    AutoHideController, COMPACT_PLAYER_HEIGHT_PX, COMPACT_PLAYER_VISUALIZER_HEIGHT_PX,
+    COMPACT_VISUALIZER_BAND_COUNT,
     MINI_PLAYER_HEIGHT_PX, MINI_PLAYER_MAX_WIDTH_PX, MINI_PLAYER_RADIUS_PX, PlayerBarControlId,
     PlayerBarMode, PlayerBarVisibility, STANDARD_PLAYER_BOTTOM_PX,
     STANDARD_PLAYER_HEIGHT_ATTACHED_LYRIC_PX, STANDARD_PLAYER_HEIGHT_DEFAULT_PX,
@@ -41,9 +41,10 @@ use twilight_shell::side_menu::{
 };
 use twilight_shell::title_bar::{
     TITLEBAR_CLOSE_HOVER_RGB, TITLEBAR_CONTROL_HEIGHT_PX, TITLEBAR_CONTROL_WIDTH_PX,
-    TITLEBAR_NOTIFICATION_DOT_SIZE_PX, TITLEBAR_PILL_HEIGHT_PX, TITLEBAR_PILL_INSET_X_PX,
-    TITLEBAR_PILL_INSET_Y_PX, TITLEBAR_PILL_RADIUS_PX, TITLEBAR_PILL_WIDTH_PX,
-    TITLEBAR_TOOLS_RULE_HEIGHT_PX, TITLEBAR_TOOLS_RULE_WIDTH_PX, TitleBarItemKind, TitleBarTool,
+    TITLEBAR_LEADING_INSET_PX, TITLEBAR_NOTIFICATION_DOT_SIZE_PX, TITLEBAR_PILL_HEIGHT_PX,
+    TITLEBAR_PILL_INSET_X_PX, TITLEBAR_PILL_INSET_Y_PX, TITLEBAR_PILL_RADIUS_PX,
+    TITLEBAR_PILL_WIDTH_PX, TITLEBAR_TOOLS_RULE_HEIGHT_PX, TITLEBAR_TOOLS_RULE_WIDTH_PX,
+    TITLEBAR_USES_NATIVE_WINDOW_CONTROLS, TitleBarItemKind, TitleBarTool,
     compute_title_bar_layout,
 };
 use twilight_shell::view_model::{PluginTitleButton, ShellAction, ShellActions, ShellViewModel};
@@ -276,22 +277,40 @@ fn title_bar_hitboxes_pills_rule_dot_and_win32_close() {
 
     assert!(layout.find(&TitleBarItemKind::Forward).is_none(), "the mouse forward stack is not a second caption button");
     let back = layout.find(&TitleBarItemKind::Back).unwrap();
-    assert_eq!(back.hitbox, ShellRect::new(0.0, 0.0, 46.0, 40.0));
-    assert_eq!(back.visual_pill, Some(ShellRect::new(7.0, 5.0, 32.0, 30.0)));
+    assert_eq!(
+        back.hitbox,
+        ShellRect::new(TITLEBAR_LEADING_INSET_PX, 0.0, 46.0, 40.0)
+    );
+    assert_eq!(
+        back.visual_pill,
+        Some(ShellRect::new(
+            7.0 + TITLEBAR_LEADING_INSET_PX,
+            5.0,
+            32.0,
+            30.0
+        ))
+    );
 
     let settings = layout
         .find(&TitleBarItemKind::Tool(TitleBarTool::Settings))
         .unwrap();
     assert!(settings.pressed);
 
-    let close = layout.find(&TitleBarItemKind::Close).unwrap();
-    assert_eq!(close.hitbox, ShellRect::new(1495.0 - 46.0, 0.0, 46.0, 40.0));
-    assert!(close.visual_pill.is_none());
+    if TITLEBAR_USES_NATIVE_WINDOW_CONTROLS {
+        assert!(layout.find(&TitleBarItemKind::Close).is_none());
+        assert!(layout.find(&TitleBarItemKind::Minimize).is_none());
+        assert!(layout.find(&TitleBarItemKind::MaximizeOrRestore).is_none());
+        assert!(layout.divider_rule.is_none());
+    } else {
+        let close = layout.find(&TitleBarItemKind::Close).unwrap();
+        assert_eq!(close.hitbox, ShellRect::new(1495.0 - 46.0, 0.0, 46.0, 40.0));
+        assert!(close.visual_pill.is_none());
 
-    let rule = layout.divider_rule.expect("1x16 divider rule");
-    assert_eq!(rule.width, TITLEBAR_TOOLS_RULE_WIDTH_PX);
-    assert_eq!(rule.height, TITLEBAR_TOOLS_RULE_HEIGHT_PX);
-    assert_eq!(rule.y, 12.0);
+        let rule = layout.divider_rule.expect("1x16 divider rule");
+        assert_eq!(rule.width, TITLEBAR_TOOLS_RULE_WIDTH_PX);
+        assert_eq!(rule.height, TITLEBAR_TOOLS_RULE_HEIGHT_PX);
+        assert_eq!(rule.y, 12.0);
+    }
 
     let dot = layout
         .notification_dot
@@ -302,11 +321,16 @@ fn title_bar_hitboxes_pills_rule_dot_and_win32_close() {
 
     assert!(layout.drag_region.width > 500.0);
 
-    // Close-only mode omits all navigation/tools and leaves only Win32 close button.
+    // Close-only mode omits all navigation/tools and leaves only the Win32 close button.
+    // macOS has no custom caption controls at all, so nothing is left there.
     model.window.close_only = true;
     let close_only_layout = compute_title_bar_layout(1495.0, &model);
-    assert_eq!(close_only_layout.buttons.len(), 1);
-    assert_eq!(close_only_layout.buttons[0].kind, TitleBarItemKind::Close);
+    if TITLEBAR_USES_NATIVE_WINDOW_CONTROLS {
+        assert!(close_only_layout.buttons.is_empty());
+    } else {
+        assert_eq!(close_only_layout.buttons.len(), 1);
+        assert_eq!(close_only_layout.buttons[0].kind, TitleBarItemKind::Close);
+    }
     assert!(close_only_layout.divider_rule.is_none());
 }
 
@@ -375,8 +399,8 @@ fn side_menu_widths_easing_tree_stems_and_playbar_clearance() {
 }
 
 #[test]
-fn player_bar_modes_14_controls_autohide_and_160_band_skyline() {
-    assert_eq!(ALL_PLAYER_BAR_CONTROLS.len(), 14);
+fn player_bar_modes_15_controls_autohide_and_160_band_skyline() {
+    assert_eq!(ALL_PLAYER_BAR_CONTROLS.len(), 15);
     assert!(
         (compute_standard_bar_height_px(14.0, 44.0, 32.0) - STANDARD_PLAYER_HEIGHT_DEFAULT_PX)
             .abs()
@@ -405,7 +429,7 @@ fn player_bar_modes_14_controls_autohide_and_160_band_skyline() {
     let attached_geom = resolve_player_bar_geometry(&model);
     assert!((attached_geom.bounds.height - 80.15).abs() < 0.01);
 
-    // Compact mode (72px normal, 216px playing desktop, 174px playing <=760px).
+    // Compact mode (72px normal, taller with the playing page's spectrum).
     model.player_bar_mode = PlayerBarMode::Compact;
     let compact_home = resolve_player_bar_geometry(&model);
     assert_eq!(compact_home.bounds.height, COMPACT_PLAYER_HEIGHT_PX);
@@ -416,15 +440,22 @@ fn player_bar_modes_14_controls_autohide_and_160_band_skyline() {
     let compact_vis_desktop = resolve_player_bar_geometry(&model);
     assert_eq!(
         compact_vis_desktop.bounds.height,
-        COMPACT_PLAYER_VISUALIZER_DESKTOP_HEIGHT_PX
+        COMPACT_PLAYER_VISUALIZER_HEIGHT_PX
     );
 
     model.window.width = BREAKPOINT_SHELL_COMPACT_PX;
     let compact_vis_narrow = resolve_player_bar_geometry(&model);
     assert_eq!(
         compact_vis_narrow.bounds.height,
-        COMPACT_PLAYER_VISUALIZER_NARROW_HEIGHT_PX
+        COMPACT_PLAYER_VISUALIZER_HEIGHT_PX
     );
+    // The spectrum must not squeeze the controls, nor hide the end of the queue drawer.
+    for (width, height) in [(1495.0, 883.0), (760.0, 560.0)] {
+        let bar = ShellRect::new(0.0, height - COMPACT_PLAYER_VISUALIZER_HEIGHT_PX, width, COMPACT_PLAYER_VISUALIZER_HEIGHT_PX);
+        let queue = resolve_queue_drawer_rect(width, height, bar);
+        assert!(queue.bottom() < bar.y && queue.y >= 48.0, "{queue:?} over {bar:?}");
+    }
+    assert!(compact_vis_narrow.bounds.height - compact_vis_narrow.visualizer_stage_height_px >= COMPACT_PLAYER_HEIGHT_PX);
 
     // Narrow player bar column gap below 680px.
     model.window.width = BREAKPOINT_NARROW_PLAYER_PX;
@@ -440,7 +471,7 @@ fn player_bar_modes_14_controls_autohide_and_160_band_skyline() {
     assert_eq!(mini.corner_radii.top_left, MINI_PLAYER_RADIUS_PX);
     assert!(mini.bounds.width <= MINI_PLAYER_MAX_WIDTH_PX);
 
-    // 14 control normalization & unplaced diffing.
+    // 15 control normalization & unplaced diffing.
     let norm = normalize_player_bar_regions(
         Some(&[PlayerBarControlId::Cover, PlayerBarControlId::Favorite]),
         Some(&[]),
@@ -455,7 +486,7 @@ fn player_bar_modes_14_controls_autohide_and_160_band_skyline() {
     assert_eq!(norm.center, vec![PlayerBarControlId::Transport]);
     assert_eq!(norm.right, vec![PlayerBarControlId::Queue]);
     let unplaced = unplaced_player_bar_controls(&norm);
-    assert_eq!(unplaced.len(), 10);
+    assert_eq!(unplaced.len(), 11);
 
     // AutoHide presentation narrowing & timer.
     let pres_std = resolve_player_bar_presentation(
@@ -541,7 +572,6 @@ fn drawers_and_m0_compatibility_behave_accurately() {
         1495.0,
         883.0,
         ShellRect::new(157.5, 796.85, 1180.0, 72.15),
-        false,
     );
     assert_eq!(q_rect.width, 480.0);
     assert!(q_rect.bottom() < 796.85);

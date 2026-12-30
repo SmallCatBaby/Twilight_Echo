@@ -88,6 +88,11 @@ impl Sections {
     pub(super) fn has_frame(&self) -> bool {
         !self.frames.is_empty()
     }
+    pub(super) fn artist_collection(&self) -> bool {
+        // A nested album or playlist still has the artist frame underneath it.
+        self.songs == Some(NcmSongs::Artist)
+            && self.frames.last().is_some_and(|f| f.kind == Stage::Artist && f.tab != Tab::Songs)
+    }
     pub(super) fn observed(&self) -> Value {
         json!({"saved":format!("{:?}",self.saved),"savedCount":self.saved_rows.len(),"savedVisible":self.saved_limit,"savedBusy":self.saved_busy,"savedError":self.saved_error,"filter":self.release,"frames":self.frames.iter().map(|f|format!("{:?}",f.kind)).collect::<Vec<_>>(),"stage":self.frames.last().map(|f|json!({"id":f.entity["id"],"rows":f.rows.len(),"lists":f.lists.len(),"tab":format!("{:?}",f.tab),"busy":f.busy,"error":f.error,"followed":f.followed})),"songs":self.songs.as_ref().map(|k|format!("{k:?}"))})
     }
@@ -407,8 +412,12 @@ impl Library {
                             f.error = set.issues.join("；");
                             if let Some(card) = set.artist {
                                 f.entity = card.clone();
-                                if at_top && f.tab == Tab::Songs && s.detail.is_none() {
-                                    s.section_songs(NcmSongs::Artist, card, cx)
+                                if at_top && s.detail.is_none() {
+                                    let scroll = (f.tab == Tab::Songs).then(|| f.scroll.clone());
+                                    s.section_songs(NcmSongs::Artist, card, cx);
+                                    if let (Some(scroll), Some(detail)) = (scroll, &s.detail) {
+                                        detail.inherit_artist_scroll(&scroll);
+                                    }
                                 }
                             }
                         }
@@ -423,14 +432,21 @@ impl Library {
         cx.notify()
     }
     fn artist_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.sections_clear_detail();
         let Some(f) = self.sections.frames.last_mut() else {
             return;
         };
+        if f.tab == tab {
+            return;
+        }
+        // The shared stage still plays the artist's songs while browsing covers.
+        // Keep the browse lease and the song list's own scroll position alive.
         f.tab = tab;
-        if tab == Tab::Songs {
-            let card = f.entity.clone();
-            self.section_songs(NcmSongs::Artist, card, cx)
+        f.scroll = gpui::ScrollHandle::new();
+        self.menu = Menu::None;
+        self.commands.clear();
+        if self.detail.is_none() && !f.busy {
+            let entity = f.entity.clone();
+            self.section_songs(NcmSongs::Artist, entity, cx);
         }
         cx.notify()
     }

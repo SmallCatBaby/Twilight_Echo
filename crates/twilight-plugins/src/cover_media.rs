@@ -3,6 +3,7 @@ use super::{checked_url, origin_hint, parse};
 use crate::{
     ProxyAwareHttpClient,
     error::{PluginError, Result},
+    proxy::MediaRoute,
 };
 use url::Url;
 
@@ -50,10 +51,28 @@ pub async fn fetch_cover(http: &ProxyAwareHttpClient, origin: &Url) -> Result<Im
     {
         url.query_pairs_mut().append_pair("param", "500y500");
     }
+    let mut route = MediaRoute::Auto;
+    let result = fetch_via(http, url.clone(), &mut route).await;
+    // Decide before reading the body. A size limit or read error is not a bad proxy.
+    let response = match result {
+        Ok(r) if super::Kind::Image.accepts(content_type(&r)) => r,
+        _ if route == MediaRoute::UsedProbe => {
+            fetch_via(http, url, &mut MediaRoute::SkipProbe).await?
+        }
+        other => other?,
+    };
+    read_image_response(response).await
+}
+
+async fn fetch_via(
+    http: &ProxyAwareHttpClient,
+    mut url: Url,
+    route: &mut MediaRoute,
+) -> Result<reqwest::Response> {
     for hops in 0..=5 {
         let headers = cover_request_headers(&url);
         let r = http
-            .media_get(&url, &headers)
+            .media_get(&url, &headers, route)
             .await
             .map_err(|_| invalid("连接失败"))?;
         if r.status().is_redirection() {
@@ -73,7 +92,7 @@ pub async fn fetch_cover(http: &ProxyAwareHttpClient, origin: &Url) -> Result<Im
         if r.status() != reqwest::StatusCode::OK {
             return Err(invalid("音源未返回图片"));
         }
-        return read_image_response(r).await;
+        return Ok(r);
     }
     Err(invalid("重定向过多"))
 }
@@ -114,12 +133,15 @@ fn normalize_declared_image_mime(raw: &str) -> String {
     }
 }
 
-pub(crate) async fn read_image_response(mut r: reqwest::Response) -> Result<ImageResponse> {
-    let declared = r
-        .headers()
+fn content_type(r: &reqwest::Response) -> &str {
+    r.headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
+}
+
+pub(crate) async fn read_image_response(mut r: reqwest::Response) -> Result<ImageResponse> {
+    let declared = content_type(&r)
         .split(';')
         .next()
         .unwrap_or("")

@@ -8,6 +8,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use twilight_core::PlaybackOrderMode;
 use twilight_gpu_fx::lyric_fx::{
     DEFAULT_WORD_FADE_WIDTH, EMPHASIS_FRAME_COUNT, EMPHASIS_MIN_DURATION_MS, KaraokeWordTiming,
@@ -43,6 +44,9 @@ mod movie_dock;
 pub mod stage;
 #[path = "playing_css.rs"]
 mod css;
+#[path = "playing_apple/mod.rs"]
+mod apple;
+pub use apple::DriftLoader;
 use twilight_theme::ThemeMode;
 use twilight_ui::{
     FluidBackdropView, LyricFxLineSurface,
@@ -530,7 +534,7 @@ mod lyric_voice_role_serde {
 }
 
 /// Voice layer inside a line (Lead / Background `x-bg` / Harmony duet).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LyricVoiceLayerModel {
     pub voice_key: String,
     #[serde(with = "lyric_voice_role_serde")]
@@ -549,7 +553,7 @@ pub struct LyricVoiceLayerModel {
 }
 
 /// Single parsed lyric row in `PlayingMusic`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LyricLineModel {
     pub row_key: String,
     pub start_sec: Option<f64>,
@@ -1055,6 +1059,11 @@ pub enum PlayingMusicAction {
     ResetMovieOffset,
     SeekToLyricLine(usize),
     ToggleFavorite,
+    SetVolume(f64),
+    ToggleMute,
+    ToggleTranslation,
+    ToggleRomanization,
+    SetLayout(twilight_core::NowPlayingLayout),
 }
 
 #[derive(Clone, Default)]
@@ -1084,6 +1093,14 @@ impl PlayingMusicActions {
     }
 }
 
+// A wheel event freezes the layout's clock, not its estimates of wrapped row heights.
+struct BrowseLayout {
+    input: u64,
+    revision: u64,
+    playhead: LyricPlayheadState,
+    interlude: Option<LyricInterlude>,
+}
+
 /// Interactive AMLL springs + layout controller maintained per-line for smooth 60–240Hz ticks.
 #[derive(Default)]
 pub struct PlayingMusicStageController {
@@ -1092,7 +1109,7 @@ pub struct PlayingMusicStageController {
     pub springs_scale: Vec<LyricSpring>,
     pub last_layout: Option<LyricLayoutResult>,
     pub last_interlude: Option<LyricInterlude>,
-    browse_layout_revision: Option<u64>,
+    browse_layout: Option<BrowseLayout>,
 }
 
 impl PlayingMusicStageController {
@@ -1143,18 +1160,30 @@ impl PlayingMusicStageController {
                 == interlude.map(|dots| dots.after_index);
         self.playhead = next_ph;
         self.last_interlude = interlude;
-        // The clock and singing set keep advancing while the reader owns the
-        // viewport. Only a new wheel delta lays out that browsing position.
-        // Existing springs must still finish travelling to their last targets.
-        let locked_browse =
-            viewport.browsing() && self.browse_layout_revision == Some(viewport.browse_revision);
-        if (targets_unchanged || locked_browse)
-            && self.last_layout.is_some()
-        {
+        let locked_browse = viewport.browsing() && self.browse_layout.as_ref().is_some_and(|b| {
+            b.input == viewport.browse_revision && b.revision == viewport.revision
+        });
+        if (targets_unchanged || locked_browse) && self.last_layout.is_some() {
             self.advance_springs(dt_seconds);
             return self.last_layout.as_ref().expect("checked above");
         }
-        self.browse_layout_revision = viewport.browsing().then_some(viewport.browse_revision);
+        if !viewport.browsing() {
+            self.browse_layout = None;
+        } else if self.browse_layout.as_ref().is_none_or(|b| b.input != viewport.browse_revision) {
+            self.browse_layout = Some(BrowseLayout {
+                input: viewport.browse_revision,
+                revision: viewport.revision,
+                playhead: self.playhead.clone(),
+                interlude,
+            });
+        }
+        let (layout_head, layout_interlude) = match &mut self.browse_layout {
+            Some(browse) => {
+                browse.revision = viewport.revision;
+                (&browse.playhead, browse.interlude)
+            }
+            None => (&self.playhead, interlude),
+        };
 
         let line_items: Vec<LyricLayoutLine> = model
             .lines
@@ -1166,7 +1195,7 @@ impl PlayingMusicStageController {
                     index,
                     line,
                     model,
-                    self.playhead.hot.contains(&index),
+                    layout_head.hot.contains(&index),
                 ),
                 is_background: !line.voices.is_empty()
                     && line
@@ -1176,11 +1205,11 @@ impl PlayingMusicStageController {
             })
             .collect();
 
-        let hot: HashSet<usize> = self.playhead.hot.iter().copied().collect();
-        let buffered: HashSet<usize> = self.playhead.buffered.iter().copied().collect();
+        let hot: HashSet<usize> = layout_head.hot.iter().copied().collect();
+        let buffered: HashSet<usize> = layout_head.buffered.iter().copied().collect();
         let focus_set = build_focus_window_set(
             &model.appearance.focus_line_count,
-            self.playhead.scroll_to_index,
+            layout_head.scroll_to_index,
             model.lines.len(),
         );
 
@@ -1194,7 +1223,7 @@ impl PlayingMusicStageController {
         opts.hot = Some(&hot);
         // The original viewport uses row zero when the plain-text source has no
         // active timestamp; the timeline's seek fallback points at the last row.
-        opts.scroll_to_index = if timeline.iter().any(|line| line.timed) { self.playhead.scroll_to_index } else { 0 };
+        opts.scroll_to_index = if timeline.iter().any(|line| line.timed) { layout_head.scroll_to_index } else { 0 };
         opts.viewport_width = viewport.width.unwrap_or(f64::from(model.viewport_width_px));
         opts.scroll_offset = viewport.offset;
         opts.bottom_reserved_px = viewport.bar_height;
@@ -1213,7 +1242,7 @@ impl PlayingMusicStageController {
         opts.blur_intensity = model.appearance.blur_intensity / 100.0;
         opts.cascade_speed_factor = resolve_cascade_speed_factor(model.appearance.cascade_speed);
         opts.focus_window = if viewport.browsing() { None } else { focus_set.as_ref() };
-        if let Some(interlude) = self.last_interlude {
+        if let Some(interlude) = layout_interlude {
             opts.interlude_after_index = Some(interlude.after_index);
             opts.interlude_dots_height = INTERLUDE_DOTS_HEIGHT_PX;
         }
@@ -1361,12 +1390,14 @@ pub struct PlayingMusicView {
     cinema_dock:cinema::Dock,
     cinema_media:cinema::Media,
     switch:instrument::handoff::Switch,
+    #[cfg(windows)]
     switch_cache:twilight_gpu_fx::stage_handoff::HandoffCache,
     timeline: Vec<LyricTimelineEntry>,
     pub mv_surface: Option<Arc<MvVideoSurface>>,
     pub lyric_surfaces: Vec<Arc<LyricFxLineSurface>>,
     pub lyric_hint: LyricHint,
     hud: HudIdle,
+    apple: apple::ApplePage,
 }
 
 /// The stage buttons fade out while the pointer rests, so the page settles
@@ -1407,8 +1438,80 @@ impl HudIdle {
 #[derive(Default)]
 pub struct LyricHint {
     pub pending: bool,
-    shown_at: Option<std::time::Instant>,
-    hidden_at: Option<std::time::Instant>,
+    reveal_at: Option<Instant>,
+    hidden_at: Option<Instant>,
+    wake: Option<(Instant, gpui::Task<()>)>,
+}
+
+#[derive(Default)]
+struct HintFrame {
+    // Seconds since reveal and normalized exit progress.
+    bubble: Option<(f32, f32)>,
+    animate: bool,
+    wake_at: Option<Instant>,
+}
+
+impl LyricHint {
+    const DELAY: Duration = Duration::from_millis(1400);
+    const LIFE: Duration = Duration::from_secs(18);
+    const OUT: Duration = Duration::from_millis(280);
+    const PULSE: Duration = Duration::from_millis(1350);
+
+    fn leave(&mut self, now: Instant) {
+        self.wake = None;
+        // Visiting another page before the reveal shouldn't consume the intro.
+        if self.reveal_at.is_some_and(|at| now < at) {
+            self.reveal_at = None;
+        }
+    }
+
+    fn frame(&mut self, now: Instant, wanted: bool, still: bool) -> HintFrame {
+        if self.reveal_at.is_none() && wanted {
+            self.reveal_at = Some(now + Self::DELAY);
+        }
+        let Some(reveal) = self.reveal_at else { return HintFrame::default() };
+        let Some(age) = now.checked_duration_since(reveal) else {
+            if !wanted {
+                self.reveal_at = None;
+                return HintFrame::default();
+            }
+            return HintFrame { wake_at: Some(reveal), ..Default::default() };
+        };
+        let expires = reveal + Self::LIFE;
+        if !wanted || now >= expires {
+            self.hidden_at.get_or_insert(now.min(expires));
+        }
+        let mut out = 0.;
+        if let Some(hidden) = self.hidden_at {
+            let elapsed = now.duration_since(hidden);
+            if still || elapsed >= Self::OUT {
+                return HintFrame::default();
+            }
+            out = elapsed.as_secs_f32() / Self::OUT.as_secs_f32();
+        }
+        let animate = !still && (age < Self::PULSE * 2 || self.hidden_at.is_some());
+        HintFrame {
+            bubble: Some((age.as_secs_f32(), out)),
+            animate,
+            wake_at: (!animate).then_some(expires),
+        }
+    }
+
+    fn schedule(&mut self, at: Option<Instant>, cx: &mut Context<PlayingMusicView>) {
+        if self.wake.as_ref().map(|(deadline, _)| *deadline) == at {
+            return;
+        }
+        self.wake = at.map(|deadline| {
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(deadline.saturating_duration_since(Instant::now())).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.lyric_hint.wake = None;
+                    cx.notify();
+                });
+            });
+            (deadline, task)
+        });
+    }
 }
 
 impl PlayingMusicView {
@@ -1422,7 +1525,9 @@ impl PlayingMusicView {
             metadata_selection: Default::default(),
             viewport: Default::default(),
             instrument: Default::default(),
-            cinema:Default::default(),cinema_dock:Default::default(),cinema_media:Default::default(),switch:Default::default(),switch_cache:Default::default(),
+            cinema:Default::default(),cinema_dock:Default::default(),cinema_media:Default::default(),switch:Default::default(),
+            #[cfg(windows)]
+            switch_cache:Default::default(),
             timeline: Vec::new(),
             fluid_surface: Some(Arc::new(FluidBackdropSurface::new(
                 FluidBackdropState::default(),
@@ -1431,6 +1536,7 @@ impl PlayingMusicView {
             lyric_surfaces: Vec::new(),
             lyric_hint: LyricHint::default(),
             hud: HudIdle::default(),
+            apple: Default::default(),
         };
         view.lyrics_changed();
         view
@@ -1441,7 +1547,10 @@ impl PlayingMusicView {
     pub fn instrument_metadata(&self) -> &VisualizerTechnical { &self.instrument.technical }
     pub fn set_instrument_metadata(&mut self,v:VisualizerTechnical){self.instrument.technical=v;}
     pub fn instrument_visible(&self)->bool{self.model.visualizer_open&&self.switch.displayed}
-    pub fn leave_playing_page(&mut self){self.model.visualizer_open=false;self.hud=HudIdle::default();self.switch=Default::default();self.cinema=Default::default();self.cinema_dock=Default::default();self.cinema_media=Default::default();self.instrument.stop();}
+    pub fn leave_playing_page(&mut self){
+        self.lyric_hint.leave(Instant::now());
+        self.model.visualizer_open=false;self.hud=HudIdle::default();self.switch=Default::default();self.cinema=Default::default();self.cinema_dock=Default::default();self.cinema_media=Default::default();self.instrument.stop();self.apple.rest();
+    }
     pub fn instrument_raw_levels(&self)->(Option<f32>,Option<f32>,Option<f32>){self.instrument.raw_levels()}
     pub fn instrument_readout(&self)->(Option<f64>,&'static str,Option<f32>,Option<f32>){self.instrument.readout()}
     pub fn instrument_control(&mut self){self.instrument.control()}
@@ -1462,6 +1571,7 @@ impl PlayingMusicView {
         let changed = self.model.lines != model.lines;
         if model.appearance != self.model.appearance {
             self.viewport.invalidate();
+            self.apple.remeasure();
         }
         self.model = model;
         if changed {
@@ -1472,6 +1582,7 @@ impl PlayingMusicView {
     }
     pub fn lyrics_changed(&mut self) {
         self.timeline = build_lyric_timeline(&self.model.lines);
+        self.apple.load_lyrics(&self.model.lines, &self.timeline);
         self.viewport.invalidate();
         self.viewport.clock.reset();
         self.viewport.offset = 0.;
@@ -1480,14 +1591,25 @@ impl PlayingMusicView {
         self.controller
             .tick_at(&self.model, &self.timeline, 0., true, true, &self.viewport);
     }
-    pub fn dismiss_stage_menu(&mut self)->bool{self.context_menu.take().is_some()}
-    pub fn set_bar_reserve(&mut self, height: f32) {
+    pub fn dismiss_stage_menu(&mut self)->bool{self.context_menu.take().is_some()||self.apple.close_popover()}
+    pub fn set_bar_reserve(&mut self, height: f32, see_through: bool) {
         self.viewport.bar_height = f64::from(height);
+        self.viewport.bar_see_through = see_through;
     }
     pub fn set_lyric_appearance(&mut self, value: LyricsAppearanceSettings) {
         if self.model.appearance != value {
             self.model.appearance = value;
             self.viewport.invalidate();
+            self.apple.remeasure();
+        }
+    }
+    /// Which extra text the lyrics carry under each line.
+    pub fn show_lyric_layers(&mut self, translation: bool, romanization: bool) {
+        let m = &mut self.model;
+        if (m.show_translation, m.show_romanization) != (translation, romanization) {
+            (m.show_translation, m.show_romanization) = (translation, romanization);
+            self.viewport.invalidate();
+            self.apple.remeasure();
         }
     }
 
@@ -1501,48 +1623,30 @@ impl PlayingMusicView {
     /// One-time bubble under the "Aa" button saying where lyric styling lives.
     /// It waits for the page to settle, pulses twice, and leaves by itself.
     fn lyric_hint_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use std::time::Instant;
-        const DELAY: f32 = 1.4;
-        const LIFE: f32 = 18.;
-        const OUT: f32 = 0.28;
         let m = &self.model;
         let wanted = self.lyric_hint.pending
             && !m.visualizer_open
             && !m.customizer_open
             && !(m.mv_enabled && m.mv_mode == MvDisplayMode::Cinema);
-        let now = Instant::now();
+        let still = cx.reduce_motion() || self.stage.motion_off;
         let hint = &mut self.lyric_hint;
-        if wanted && hint.shown_at.is_none() {
-            hint.shown_at = Some(now);
-        }
-        let shown = hint.shown_at?;
-        let age = now.duration_since(shown).as_secs_f32();
-        if hint.hidden_at.is_none() && (!wanted || age > DELAY + LIFE) {
-            hint.hidden_at = Some(now);
-        }
-        let out = hint.hidden_at.map_or(0., |t| now.duration_since(t).as_secs_f32() / OUT);
-        let still = cx.reduce_motion();
-        if out >= 1. || (still && hint.hidden_at.is_some()) || age < DELAY {
-            if age < DELAY && hint.hidden_at.is_none() {
-                window.request_animation_frame();
-            }
-            return None;
+        let frame = hint.frame(Instant::now(), wanted, still);
+        hint.schedule(frame.wake_at, cx);
+        let (t, out) = frame.bubble?;
+        if frame.animate {
+            window.request_animation_frame();
         }
         let ease = |t: f32| { let t = t.clamp(0., 1.); 1. - (1. - t).powi(4) };
         let pop = |t: f32| {
             let t = t.clamp(0., 1.);
             1. + 2.70158 * (t - 1.).powi(3) + 1.70158 * (t - 1.).powi(2)
         };
-        let t = age - DELAY;
         let (enter, rise) = if still { (1., 1.) } else { (ease(t / 0.42), pop(t / 0.56)) };
         let leave = if still { 0. } else { ease(out) };
         let alpha = enter * (1. - leave);
         let lift = (1. - rise) * 10. - leave * 6.;
         // Two soft rings radiate from the button, then the bubble just waits.
-        let rings = if still { 0. } else { t / 1.35 };
-        if !still && (t < 0.6 || rings < 2. || hint.hidden_at.is_some()) {
-            window.request_animation_frame();
-        }
+        let rings = if still { 0. } else { t / LyricHint::PULSE.as_secs_f32() };
         let mut layer = div().absolute().inset_0().size_full();
         if rings < 2. && hint.hidden_at.is_none() {
             let r = rings.fract();
@@ -1740,7 +1844,7 @@ impl PlayingMusicView {
         // Resting on the buttons keeps them up; leaving produces motion again.
         let p = window.mouse_position();
         let over = window.is_window_hovered()
-            && (34. ..140.).contains(&p.x.as_f32())
+            && (34. ..190.).contains(&p.x.as_f32())
             && (48. ..104.).contains(&p.y.as_f32());
         let hud = &mut self.hud;
         let idle = now.duration_since(*hud.active.get_or_insert(now));
@@ -1826,33 +1930,71 @@ impl PlayingMusicView {
                     "button", &["lyric-style-button"],
                     move |style| style.bg(hover).border_color(hover_border)))
             })
+            .when(!m.visualizer_open && !m.customizer_open, |d| {
+                let act = self.actions.clone();
+                d.child(css::control(div()
+                    .id("pm-apple-page-btn").absolute().left(px(142.)).top(px(56.))
+                    .w(px(40.)).h(px(40.))
+                    .role(gpui::Role::Button)
+                    .aria_label(twilight_ui::l(twilight_ui::ActiveLocaleState::current(cx), "切换到 Apple Music 风格", "Switch to Apple Music Style"))
+                    .rounded_full()
+                    .bg(surface)
+                    .border_1().border_color(border)
+                    .flex().items_center().justify_center()
+                    .cursor_pointer()
+                    .on_click(move |_ev, _w, _cx| act.dispatch(&PlayingMusicAction::SetLayout(twilight_core::NowPlayingLayout::AppleMusic)))
+                    .child(twilight_ui::icons::contribution_icon("ph ph-quotes", px(19.), label)),
+                    "button", &["lyric-style-button"],
+                    move |style| style.bg(hover).border_color(hover_border)))
+            })
     }
 }
 impl Render for PlayingMusicView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The visualizer draws the cover without the shared surface.
+        // The Apple page and the visualizer draw the cover without the shared surface.
         if let Some(url) = &self.model.cover_url {
             twilight_ui::cover_sampling::keep_playback_cover(url, cx);
+        }
+        if self.shows_apple_page() {
+            self.lyric_hint.leave(Instant::now());
+            return self.render_apple(window, cx);
         }
         let viewport = window.viewport_size();
         let w = f32::from(viewport.width);
         let h = f32::from(viewport.height);
         let pose=self.switch.frame(self.model.visualizer_open,self.stage.full_motion,self.stage.motion_off,std::time::Instant::now());
-        let fx=pose.map(|p|{
+        let paper = self.stage.background_color.unwrap_or(if self.model.theme_mode == ThemeMode::Light { 0xeceef3 } else { 0x0b0f15 });
+        if pose.is_some() {
             window.request_animation_frame();
+        }
+        #[cfg(windows)]
+        let fx=pose.map(|p|{
             let surface:Arc<dyn gpui::CustomGpuSurface>=Arc::new(twilight_gpu_fx::stage_handoff::HandoffSurface{
                 cache:self.switch_cache.clone(),zoom:p.zoom,offset_px:p.y*window.scale_factor(),
-                opacity:p.opacity,background:self.stage.background_color.unwrap_or(if self.model.theme_mode==ThemeMode::Light{0xeceef3}else{0x0b0f15}),
+                opacity:p.opacity,background:paper,
             });
             div().absolute().inset_0().size_full().occlude()
                 .child(gpui::surface(surface).size_full()).into_any_element()
         });
+        #[cfg(windows)]
+        let handoff = |stage: gpui::Stateful<gpui::Div>| stage.children(fx);
+        #[cfg(not(windows))]
+        let handoff = |stage: gpui::Stateful<gpui::Div>| {
+            let Some(p) = pose else { return stage };
+            div().id("playing-stage-handoff").relative().size_full().overflow_hidden()
+                .child(twilight_gpu_fx::stage_handoff::HandoffSurface {
+                    content: stage.into_any_element(), zoom: p.zoom, offset: px(p.y),
+                    opacity: p.opacity, background: paper,
+                })
+                .child(div().absolute().inset_0().occlude())
+        };
         if self.model.mv_enabled&&self.movie_animating&&!self.model.visualizer_open {window.request_animation_frame();}
         let watch=self.hud_watch(cx);
         if self.switch.displayed {
+            self.lyric_hint.leave(Instant::now());
             let alpha=self.hud_alpha(self.model.customizer_open||self.context_menu.is_some(),window,cx);
             let hud=self.stage_hud(alpha,cx);
-            return css::surface(self.instrument_page(window,cx).children(fx).child(hud).child(watch),"div",&["playing-music", "bg-fluid"])
+            return css::surface(handoff(self.instrument_page(window,cx)).child(hud).child(watch),"div",&["playing-music", "bg-fluid"])
                 .playback_document(twilight_ui::ActiveThemeState::for_window(window, cx)).into_any_element();
         }
         let pending = self.pending_label_for(twilight_ui::ActiveLocaleState::current(cx));
@@ -1861,7 +2003,8 @@ impl Render for PlayingMusicView {
             h,
             self.model.lines.is_empty() && pending.is_none(),
             &self.model.appearance,
-        );
+        )
+        .clear_player_bar(h, self.viewport.bar_height as f32);
         let custom_backdrop = self.stage.page_background_ink.is_some();
         let background = (!custom_backdrop).then(|| self.render_backdrop(window, cx));
         if !g.single {
@@ -1940,7 +2083,7 @@ impl Render for PlayingMusicView {
             let movie=if media.group<1.{twilight_ui::css_motion::translated_target(movie,Default::default(),media.group).into_any_element()}else{movie.into_any_element()};
             root=root.child(div().absolute().inset_0().size_full().child(movie_layers::MovieLayers{movie,cover,cinema}));
         }else{root=root.children(cover);}
-        root = root.children(fx).when(!m.mv_enabled||m.mv_mode!=MvDisplayMode::Cinema||m.mv_chrome_revealed,|d|d.child(hud)).children(hint).child(watch).on_mouse_down(
+        root = handoff(root).when(!m.mv_enabled||m.mv_mode!=MvDisplayMode::Cinema||m.mv_chrome_revealed,|d|d.child(hud)).children(hint).child(watch).on_mouse_down(
             MouseButton::Right,
             cx.listener(|view, e: &gpui::MouseDownEvent, w, cx| {
                 view.open_stage_menu(e.position, None, w, cx);
@@ -1977,6 +2120,81 @@ pub fn format_time_sec(sec: f64) -> String {
 
 pub fn format_time_chip(position_sec: f64, duration_sec: f64) -> String {
     format!("{} / {}", format_time_sec(position_sec), format_time_sec(duration_sec))
+}
+
+#[cfg(test)]
+mod lyric_hint_tests {
+    use super::{Duration, HintFrame, Instant, LyricHint};
+
+    fn assert_quiet(frame: HintFrame, wake_at: Option<Instant>) {
+        assert!(frame.bubble.is_none());
+        assert!(!frame.animate);
+        assert_eq!(frame.wake_at, wake_at);
+    }
+
+    #[test]
+    fn paused_hint_only_animates_during_pulses_and_exit() {
+        let mut hint = LyricHint::default();
+        let start = Instant::now();
+        let reveal = start + Duration::from_millis(1400);
+        let end = reveal + Duration::from_secs(18);
+        assert_quiet(hint.frame(start, false, false), None);
+        assert_quiet(hint.frame(start, true, false), Some(reveal));
+        assert_quiet(hint.frame(reveal - Duration::from_millis(1), true, false), Some(reveal));
+        for ms in [0, 1350, 2699] {
+            let frame = hint.frame(reveal + Duration::from_millis(ms), true, false);
+            assert!(frame.animate && frame.bubble.is_some() && frame.wake_at.is_none());
+        }
+        for ms in [2700, 17999] {
+            let frame = hint.frame(reveal + Duration::from_millis(ms), true, false);
+            assert!(!frame.animate && frame.bubble.is_some());
+            assert_eq!(frame.wake_at, Some(end));
+        }
+        let exit = hint.frame(end, true, false);
+        assert!(exit.animate && exit.bubble.is_some() && exit.wake_at.is_none());
+        assert_quiet(hint.frame(end + Duration::from_millis(280), true, false), None);
+    }
+
+    #[test]
+    fn reduced_motion_still_expires_on_a_paused_page() {
+        let mut hint = LyricHint::default();
+        let start = Instant::now();
+        let reveal = start + LyricHint::DELAY;
+        assert_quiet(hint.frame(start, true, true), Some(reveal));
+        let frame = hint.frame(reveal, true, true);
+        assert!(!frame.animate && frame.bubble.is_some());
+        assert_eq!(frame.wake_at, Some(reveal + LyricHint::LIFE));
+        assert_quiet(hint.frame(reveal + LyricHint::LIFE, true, true), None);
+    }
+
+    #[test]
+    fn early_leave_restarts_delay_but_late_return_does_not_replay() {
+        let mut hint = LyricHint::default();
+        let start = Instant::now();
+        hint.frame(start, true, false);
+        hint.leave(start + Duration::from_millis(250));
+        let back = start + Duration::from_secs(3);
+        let reveal = back + LyricHint::DELAY;
+        assert_quiet(hint.frame(back, true, false), Some(reveal));
+        assert!(hint.frame(reveal, true, false).animate);
+        hint.leave(reveal + Duration::from_secs(1));
+        assert_quiet(hint.frame(reveal + Duration::from_secs(30), true, false), None);
+    }
+
+    #[test]
+    fn dismissal_cancels_timeout_and_does_not_restart_the_intro() {
+        let mut hint = LyricHint::default();
+        let start = Instant::now();
+        hint.frame(start, true, false);
+        assert_quiet(hint.frame(start + Duration::from_secs(1), false, false), None);
+        let back = start + Duration::from_secs(2);
+        hint.frame(back, true, false);
+        let visible = back + Duration::from_secs(5);
+        assert!(hint.frame(visible, true, false).wake_at.is_some());
+        let exit = hint.frame(visible, false, false);
+        assert!(exit.animate && exit.wake_at.is_none());
+        assert_quiet(hint.frame(visible + LyricHint::OUT, true, false), None);
+    }
 }
 
 #[cfg(test)]

@@ -279,7 +279,7 @@ impl TwilightDesktopApp {
             self.close_desktop_lyrics(cx);
         }
         if let Some(runtime) = self.runtime.clone() {
-            self.project_playback(&runtime, &runtime.app().playback().snapshot(), cx);
+            self.refresh_playback(&runtime, cx);
         }
     }
 
@@ -772,7 +772,25 @@ impl TwilightDesktopApp {
     }
     pub(super) fn close_lyric_editor(&mut self,cx:&mut Context<Self>){
         if let Some(editor)=&self.lyric_editor && !editor.update(cx,|e,cx|{let ok=e.save();cx.notify();ok}){return}
-        self.lyric_editor=None;self.refresh_settings_projection();self.shell.update(cx,|sh,cx|{sh.hifi_hidden_for_lyrics=false;cx.notify()});self.playing_music.update(cx,|p,cx|{p.model.customizer_open=false;cx.notify();});cx.notify();
+        self.lyric_editor=None;self.refresh_settings_projection();self.shell.update(cx,|sh,cx|{sh.hifi_hidden_for_lyrics=false;cx.notify()});self.playing_music.update(cx,|p,cx|{p.model.customizer_open=false;cx.notify();});self.sync_shell_chrome(cx);cx.notify();
+    }
+
+    pub(super) fn set_playing_layout(&mut self, layout: twilight_core::NowPlayingLayout, cx: &mut Context<Self>) {
+        if let Some(rt) = &self.runtime
+            && let Err(e) = rt.app().update_settings(|s| s.now_playing_layout = layout)
+        {
+            return self.report_error(e.to_string(), cx);
+        }
+        self.playing_music.update(cx, |p, cx| {
+            p.stage.layout = layout;
+            p.model.visualizer_open = false;
+            p.stop_instrument();
+            p.dismiss_stage_menu();
+            cx.notify();
+        });
+        self.refresh_settings_projection();
+        self.sync_shell_chrome(cx);
+        cx.notify();
     }
 
     pub(super) fn handle_playing_action(&mut self, action: PlayingMusicAction, cx: &mut Context<Self>) {
@@ -811,6 +829,7 @@ impl TwilightDesktopApp {
                     let queue=self.event_queue.clone();let page=self.playing_music.clone();let rt=self.runtime.clone();
                     self.lyric_editor=Some(cx.new(|cx|crate::lyric_editor::Editor::new(page,rt,Arc::new(move|s|push_event(&queue,AppEvent::LyricEditor(s))),cx)));
                     self.playing_music.update(cx,|p,_|{p.model.customizer_open=true;p.lyric_hint.pending=false;});
+                    self.sync_shell_chrome(cx);
                     cx.notify();
                 }
             }
@@ -838,6 +857,28 @@ impl TwilightDesktopApp {
                 }
             }
             PlayingMusicAction::ToggleFavorite => self.toggle_favorite(cx),
+            PlayingMusicAction::SetVolume(volume) => self.set_volume(volume, cx),
+            PlayingMusicAction::ToggleMute => self.toggle_user_mute(cx),
+            action @ (PlayingMusicAction::ToggleTranslation | PlayingMusicAction::ToggleRomanization) => {
+                let translation = action == PlayingMusicAction::ToggleTranslation;
+                let m = &self.playing_music.read(cx).model;
+                let mut shown = (m.show_translation, m.show_romanization);
+                if let Some(rt) = &self.runtime {
+                    if let Err(e) = rt.app().lyrics().toggle_display_layer(if translation { 1 } else { 2 }) {
+                        return self.report_error(e.to_string(), cx);
+                    }
+                    shown = rt.app().lyrics().display_preferences();
+                } else if translation {
+                    shown.0 = !shown.0;
+                } else {
+                    shown.1 = !shown.1;
+                }
+                self.playing_music.update(cx, |p, cx| {
+                    p.show_lyric_layers(shown.0, shown.1);
+                    cx.notify();
+                });
+            }
+            PlayingMusicAction::SetLayout(layout) => self.set_playing_layout(layout, cx),
             PlayingMusicAction::ToggleMvOriginalAudio => {
                 if let Some(rt)=self.runtime.as_ref()&&let Err(e)=self.movie.toggle_audio(rt){self.report_error(e.to_string(),cx);}
             }
@@ -1032,13 +1073,17 @@ impl TwilightDesktopApp {
             return;
         }
         let config = DynamicIslandConfig::default().normalized();
+        let Some(display) = cx.displays().into_iter().find(|d| Some(d.id()) == self.main_display)
+            .or_else(|| cx.primary_display()) else { return };
+        let area = display.visible_bounds();
         let bounds = LogicalRect::new(
-            0,
-            0,
-            MAIN_WINDOW_WIDTH_PX as i32,
-            MAIN_WINDOW_HEIGHT_PX as i32,
+            area.left().as_f32().round() as i32,
+            area.top().as_f32().round() as i32,
+            area.size.width.as_f32().round() as i32,
+            area.size.height.as_f32().round() as i32,
         );
-        let opts = DynamicIslandWindow::window_options(&config, bounds);
+        let mut opts = DynamicIslandWindow::window_options(&config, bounds);
+        opts.display_id = Some(display.id());
         let eq = self.event_queue.clone();
         let snap = self.current_mini_snapshot(cx);
         let lyrics = self.seed_bundle.dynamic_island_lyrics.clone();
@@ -1214,7 +1259,34 @@ impl TwilightDesktopApp {
             if !ev.is_held && self.shortcut_enabled("closeWindow") {
                 self.handle_shell_action(ShellAction::WindowClose, window, cx);
             }
+            return;
         }
+        match ev.keystroke.key.as_str() {
+            "tab" | "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown" => {
+                self.keyboard_focus = true;
+            }
+            // A click leaves its button or list focused, and that control would swallow the next
+            // Space. Only a control reached from the keyboard keeps Space for itself.
+            "space" if !modifiers.modified() && !self.keyboard_focus && self.space_plays(window, cx) => {
+                window.prevent_default();
+                cx.stop_propagation();
+                if !ev.is_held {
+                    self.toggle_play_pause(cx);
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn space_plays(&self, window: &Window, cx: &App) -> bool {
+        self.shortcut_enabled("playbackSpace")
+            && !self.rhine.active
+            && self.lyric_editor.is_none()
+            && !(self.sdk_collection.is_some() && self.shared.lock().is_ok_and(|s| s.active_tool.is_none()))
+            && !self.welcome_active()
+            && self.dialogs_host.read(cx).model.active_dialog.is_none()
+            && !twilight_ui::settings_text_input::takes_plain_keys(window, cx)
     }
 
     fn shortcut_enabled(&self, id: &str) -> bool {
@@ -1444,7 +1516,7 @@ impl TwilightDesktopApp {
                         window.focus(&self.focus_handle, cx);
                     }
                     if let Some(runtime) = self.runtime.clone() {
-                        self.project_playback(&runtime, &runtime.app().playback().snapshot(), cx);
+                        self.refresh_playback(&runtime, cx);
                     }
                 }
             }
@@ -1473,7 +1545,7 @@ impl TwilightDesktopApp {
                         cx.notify();
                     });
                     if let Some(runtime) = self.runtime.clone() {
-                        self.project_playback(&runtime, &runtime.app().playback().snapshot(), cx);
+                        self.refresh_playback(&runtime, cx);
                     }
                 }
             }
@@ -1483,7 +1555,7 @@ impl TwilightDesktopApp {
                 result,
             } => {
                 if let Some(runtime) = self.runtime.clone() {
-                    self.project_playback(&runtime, &runtime.app().playback().snapshot(), cx);
+                    self.refresh_playback(&runtime, cx);
                 }
                 self.shell.update(cx, |shell, cx| {
                     shell.model.queue.busy = false;

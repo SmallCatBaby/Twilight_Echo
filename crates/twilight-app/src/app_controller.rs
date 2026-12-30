@@ -15,6 +15,10 @@ mod dialog_actions;
 mod dispatch;
 mod events;
 mod live_state;
+#[cfg(feature = "frame-metrics")]
+mod motion_tour;
+#[cfg(feature = "frame-metrics")]
+pub use motion_tour::run_motion_tour;
 mod navigation;
 mod playback_projection;
 mod playlist_dialogs;
@@ -31,7 +35,7 @@ pub(crate) use bootstrap::resolve_production_paths;
 pub(crate) use events::push_event;
 pub use events::{AppEvent, AppEventQueue, SharedEventQueue};
 use navigation::page_title_for_id;
-pub(crate) use playback_projection::source_quality_tier;
+pub(crate) use playback_projection::{clicked_playback, source_quality_tier};
 pub use render::main_window_options;
 use render::render_routed_page_content;
 pub(crate) use render::wrap_hub_scrollable;
@@ -206,11 +210,15 @@ pub mod recording_rating_probe;
 #[path="provider_collection_probe.rs"] pub mod provider_collection_probe;
 #[path="wallpaper_movie.rs"] mod wallpaper_movie;
 #[cfg(feature="visual-tests")] #[path="playing_credits_probe.rs"] pub mod playing_credits_probe;
+#[cfg(all(windows,feature="visual-tests"))]
+#[path="playing_layout_probe.rs"] pub mod playing_layout_probe;
 #[cfg(feature="visual-tests")] #[path="default_home_probe.rs"] pub mod default_home_probe;
 #[cfg(feature="visual-tests")] #[path="builtins_probe.rs"] pub mod builtins_probe;
 #[cfg(feature="visual-tests")] #[path="compact_bar_probe.rs"] pub mod compact_bar_probe;
 #[cfg(feature="visual-tests")] #[path="chrome_probe.rs"] pub mod chrome_probe;
 #[cfg(feature="visual-tests")] #[path="keyboard_probe.rs"] pub mod keyboard_probe;
+#[cfg(all(windows,feature="visual-tests"))]
+#[path="track_switch_probe.rs"] pub mod track_switch_probe;
 #[cfg(feature="visual-tests")] #[path="remote_settings_probe.rs"] pub mod remote_settings_probe;
 #[cfg(feature="visual-tests")] #[path="collection_grids_probe.rs"] pub mod collection_grids_probe;
 #[cfg(feature="visual-tests")] #[path="live_route_probe.rs"] pub mod live_route_probe;
@@ -382,6 +390,7 @@ impl RenderSharedState {
             && !self.playing_page_open
             && self.active_tool == Some(TitleBarTool::Appearance)
             && !self.appearance_classic
+            && !self.appearance_workspace.pending_leave
             && self.nova_studio.is_some()
             && twilight_ui::nova::live()
     }
@@ -402,6 +411,8 @@ pub struct TwilightDesktopApp {
     pub(crate) removal: library_removal::State,
     removal_return_focus:Option<FocusHandle>,
     pub(crate) focus_handle: FocusHandle,
+    /// Focus was last moved with Tab or the arrow keys, not left behind by a click.
+    pub(crate) keyboard_focus: bool,
     pub(crate) shell: Entity<AppShellView>,
     pub(crate) local_pages: Entity<LocalPagesView>,
     pub(crate) artist_profile:Entity<crate::artist_profile_controller::Profile>,
@@ -507,6 +518,8 @@ pub struct TwilightDesktopApp {
     projected_entry: Option<twilight_core::twilight_db::queue::QueueEntryView>,
     projected_snapshot: Option<Arc<serde_json::Value>>,
     projected_has_duration: bool,
+    /// The next committed playback state needs a full projection, even if it looks unchanged.
+    playback_stale: bool,
     projected_settings: Option<Arc<twilight_core::AppSettings>>,
     projected_artwork_revision: Option<u64>,
     pub(crate) last_loudness_progress: Option<(usize, usize)>,
